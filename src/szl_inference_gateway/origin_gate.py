@@ -14,7 +14,11 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
-from .payment_context_shadow import MAX_LIFETIME_SECONDS, _check_context
+from .payment_context_shadow import (
+    MAX_LIFETIME_SECONDS,
+    EvidenceHold,
+    _check_context,
+)
 
 _RESOURCE_BY_PATH = {
     "/v1/chat/completions": "https://inference.a-11-oy.com/v1/chat/completions",
@@ -62,12 +66,21 @@ def authorize_payment_context(
     jwks_bytes: bytes | None,
     expected_jwks_sha256: str | None,
     replay_cache: ReplayCache,
+    tier_table: Mapping[str, frozenset[str]] | None = None,
 ) -> dict[str, Any]:
     """Return a fixed authorization decision for one origin request."""
     now = int(time.time()) if now_unix is None else now_unix
     resource = _RESOURCE_BY_PATH.get(path)
     token = _header(headers, "PAYMENT-CONTEXT")
     try:
+        amount_allowlist = None
+        if tier_table is not None:
+            pinned = tier_table.get(resource) if resource is not None else None
+            if not isinstance(pinned, frozenset) or not pinned:
+                # The tier table IS the route pin: a route without pinned
+                # amounts is not admitted, never permissive (fail-closed).
+                raise EvidenceHold("COMPUTE_ROUTE_NOT_APPROVED")
+            amount_allowlist = pinned
         _check_context(
             token,
             jwks_bytes,
@@ -75,6 +88,7 @@ def authorize_payment_context(
             method=method,
             resource=resource,
             now_unix=now,
+            amount_allowlist=amount_allowlist,
         )
         replay_cache.consume(token, now_unix=now)
     except Exception as exc:  # noqa: BLE001 - all gate failures deny
