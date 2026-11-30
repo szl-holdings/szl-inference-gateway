@@ -141,6 +141,7 @@ def _check_context(
     method: str,
     resource: str,
     now_unix: int,
+    amount_allowlist: frozenset[str] | tuple[str, ...] | None = None,
 ) -> None:
     """Validate claims to a *source-only observation*. Never authorizes forwarding."""
     if (
@@ -208,9 +209,20 @@ def _check_context(
         _hold("AUDIENCE_INVALID")
     if type(decoded.get("scheme")) is not str or decoded["scheme"] != "exact":
         _hold("PAYMENT_SCHEME_INVALID")
+    if amount_allowlist is None:
+        # Legacy pin: the single exact economy amount (unchanged behavior).
+        allowed_amounts: frozenset[str] | tuple[str, ...] = (EXACT_AMOUNT_ATOMIC,)
+    elif (
+        type(amount_allowlist) in (set, frozenset, list, tuple)
+        and all(type(item) is str for item in amount_allowlist)
+    ):
+        allowed_amounts = amount_allowlist
+    else:
+        # A malformed pin admits nothing: fail closed, never permissive.
+        allowed_amounts = ()
     if (
         type(decoded.get("amount")) is not str
-        or decoded["amount"] != EXACT_AMOUNT_ATOMIC
+        or decoded["amount"] not in allowed_amounts
     ):
         _hold("PAYMENT_AMOUNT_INVALID")
     for name in ("iat", "nbf", "exp"):
