@@ -33,8 +33,7 @@ SaladCloud GPU container (RTX 4090-class)
 
 ## Why a llama.cpp fork
 
-Mainline llama.cpp (b12359 at the time of the cutover) cannot load the `PQ2_0` quantization family. The [PrismML-Eng fork](https://github.com/PrismML-Eng/llama.cpp) exists for exactly this quant class. The recipe pins release `prism-b12128-d7b2896` (bin-linux-cuda-12.8-x
-64).
+Mainline llama.cpp (b12359 at the time of the cutover) cannot load the `PQ2_0` quantization family. The [PrismML-Eng fork](https://github.com/PrismML-Eng/llama.cpp) exists for exactly this quant class. The recipe pins release `prism-b12128-d7b2896` (bin-linux-cuda-12.8-x64).
 
 ## Deploy
 
@@ -55,8 +54,7 @@ served. See `docs/PAYMENT_CONTEXT_GATE.md` for the operator contract.
 
 The monetization worker is zone-wide: it follows any origin behind the zone automatically, so cutover to this origin was a single DNS record change (CNAME to the tunnel) and **rollback is the same single DNS PATCH back**. Pricing lives in the worker (USDC on Base, $0.02 per request). See the [Cloudflare monetization gateway docs](https://developers.cloudflare.com/monetization-gateway/) and the [x402 specification](https://github.com/x402-foundation/x402).
 
-## Python pac
-kage
+## Python package
 
 ```bash
 pip install szl-inference-gateway
@@ -77,8 +75,7 @@ For an **independently authorized** bounded x402 challenge check only, the opera
 
 ## Scope & limits
 
-This repository documents the source-owned gateway and separately distinguishes read-only discovery, x402 challenge posture and signed origin authorization. The recipe enforces the or
-igin-side gate before paid forwarding and fails boot when its runtime JWKS configuration is absent. It does not claim model quality, SLA, uptime, or paid-transaction correctness beyond the receipts linked above. The probe reports what it measured, or an error - never a fake ready state.
+This repository documents the source-owned gateway and separately distinguishes read-only discovery, x402 challenge posture and signed origin authorization. The recipe enforces the origin-side gate before paid forwarding and fails boot when its runtime JWKS configuration is absent. It does not claim model quality, SLA, uptime, or paid-transaction correctness beyond the receipts linked above. The probe reports what it measured, or an error - never a fake ready state.
 
 ## License
 
