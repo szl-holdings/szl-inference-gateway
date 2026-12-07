@@ -33,7 +33,8 @@ SaladCloud GPU container (RTX 4090-class)
 
 ## Why a llama.cpp fork
 
-Mainline llama.cpp (b12359 at the time of the cutover) cannot load the `PQ2_0` quantization family. The [PrismML-Eng fork](https://github.com/PrismML-Eng/llama.cpp) exists for exactly this quant class. The recipe pins release `prism-b12128-d7b2896` (bin-linux-cuda-12.8-x64).
+Mainline llama.cpp (b12359 at the time of the cutover) cannot load the `PQ2_0` quantization family. The [PrismML-Eng fork](https://github.com/PrismML-Eng/llama.cpp) exists for exactly this quant class. The recipe pins release `prism-b12128-d7b2896` (bin-linux-cuda-12.8-x
+64).
 
 ## Deploy
 
@@ -54,7 +55,8 @@ served. See `docs/PAYMENT_CONTEXT_GATE.md` for the operator contract.
 
 The monetization worker is zone-wide: it follows any origin behind the zone automatically, so cutover to this origin was a single DNS record change (CNAME to the tunnel) and **rollback is the same single DNS PATCH back**. Pricing lives in the worker (USDC on Base, $0.02 per request). See the [Cloudflare monetization gateway docs](https://developers.cloudflare.com/monetization-gateway/) and the [x402 specification](https://github.com/x402-foundation/x402).
 
-## Python package
+## Python pac
+kage
 
 ```bash
 pip install szl-inference-gateway
@@ -75,8 +77,17 @@ For an **independently authorized** bounded x402 challenge check only, the opera
 
 ## Scope & limits
 
-This repository documents the source-owned gateway and separately distinguishes read-only discovery, x402 challenge posture and signed origin authorization. The recipe enforces the origin-side gate before paid forwarding and fails boot when its runtime JWKS configuration is absent. It does not claim model quality, SLA, uptime, or paid-transaction correctness beyond the receipts linked above. The probe reports what it measured, or an error - never a fake ready state.
+This repository documents the source-owned gateway and separately distinguishes read-only discovery, x402 challenge posture and signed origin authorization. The recipe enforces the or
+igin-side gate before paid forwarding and fails boot when its runtime JWKS configuration is absent. It does not claim model quality, SLA, uptime, or paid-transaction correctness beyond the receipts linked above. The probe reports what it measured, or an error - never a fake ready state.
 
 ## License
 
 Apache-2.0 (see [LICENSE](LICENSE)). Third-party components used by deployments of this recipe: llama.cpp (MIT, PrismML-Eng fork build), cloudflared (Cloudflare), and the Ternary-Bonsai-2-27B model weights, which carry their own license on the [Hugging Face Hub](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf).
+
+
+## Published releases (PyPI alignment)
+
+- `szl-inference-gateway` **0.1.0** on PyPI: <https://pypi.org/project/szl-inference-gateway/>
+  - `szl_inference_gateway-0.1.0-py3-none-any.whl` sha256 `4d26f772067f66bf8e273025b65ddeac05ece11fbe7a53a40faebae48e6ea81c`
+  - `szl_inference_gateway-0.1.0.tar.gz` sha256 `23ded6fb282326682f2b7edb522aa32887732402f7372c4c07ff60ea15746689`
+- The SZL evidence-core schemas (receipt/verdict/lineage formats) are published for consumers and auditors at <https://huggingface.co/datasets/SZLHOLDINGS/szl-evidence-schemas>.
