@@ -148,7 +148,7 @@ class OriginHandler(BaseHTTPRequestHandler):
 class OriginServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, handler, *, backend_port: int, cosmos_backend_port: int | None, jwks_bytes: bytes, jwks_sha256: str):
+    def __init__(self, address, handler, *, backend_port: int, jwks_bytes: bytes, jwks_sha256: str, cosmos_backend_port: int | None = None):
         pin = load_pinned_origin(
             backend_port,
             env_port=None,
