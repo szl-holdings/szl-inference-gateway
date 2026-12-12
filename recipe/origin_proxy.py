@@ -18,6 +18,7 @@ if str(SRC) not in sys.path:
 
 from szl_inference_gateway.origin_allowlist import (  # noqa: E402
     OriginConfigError,
+    PinnedOrigin,
     assess_redirect,
     load_pinned_origin,
 )
@@ -52,14 +53,22 @@ class OriginHandler(BaseHTTPRequestHandler):
         # caller's string, even when the caller already compared it.
         if path == "/health":
             safe_path = "/health"
+            pin = self.server.pin
         elif path == "/v1/models":
             safe_path = "/v1/models"
+            pin = self.server.pin
         elif path == "/v1/chat/completions":
             safe_path = "/v1/chat/completions"
+            pin = self.server.pin
+        elif path == "/v1/cosmos/generate":
+            safe_path = "/generate"
+            pin = self.server.cosmos_pin
+            if pin is None:
+                self._deny("COSMOS_BACKEND_UNCONFIGURED", 503)
+                return
         else:
             self._deny("ROUTE_NOT_EXPOSED", 404)
             return
-        pin = self.server.pin
         if pin.scheme != "http" or pin.host != "127.0.0.1" or type(pin.port) is not int:
             self._deny("ORIGIN_NOT_ALLOWLISTED", 502)
             return
@@ -100,6 +109,8 @@ class OriginHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if self.path == "/v1/chat/completions":
             safe_path = "/v1/chat/completions"
+        elif self.path == "/v1/cosmos/generate":
+            safe_path = "/v1/cosmos/generate"
         else:
             self._deny("ROUTE_NOT_EXPOSED", 404)
             return
@@ -118,7 +129,7 @@ class OriginHandler(BaseHTTPRequestHandler):
         gate = authorize_payment_context(
             self.headers,
             method="POST",
-            path=safe_path,
+            path=self.path,
             now_unix=int(time.time()),
             jwks_bytes=self.server.jwks_bytes,
             expected_jwks_sha256=self.server.jwks_sha256,
@@ -137,7 +148,7 @@ class OriginHandler(BaseHTTPRequestHandler):
 class OriginServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, handler, *, backend_port: int, jwks_bytes: bytes, jwks_sha256: str):
+    def __init__(self, address, handler, *, backend_port: int, jwks_bytes: bytes, jwks_sha256: str, cosmos_backend_port: int | None = None):
         pin = load_pinned_origin(
             backend_port,
             env_port=None,
@@ -146,6 +157,10 @@ class OriginServer(ThreadingHTTPServer):
         super().__init__(address, handler)
         self.pin = pin
         self.backend_port = pin.port
+        self.cosmos_pin = (
+            PinnedOrigin(scheme="http", host="127.0.0.1", port=cosmos_backend_port)
+            if cosmos_backend_port is not None else None
+        )
         self.jwks_bytes = jwks_bytes
         self.jwks_sha256 = jwks_sha256
         self.replay_cache = ReplayCache()
@@ -156,6 +171,11 @@ def main() -> None:
     parser.add_argument("--listen-host", default=os.environ.get("ORIGIN_GATE_HOST", "127.0.0.1"))
     parser.add_argument("--listen-port", type=int, default=int(os.environ.get("ORIGIN_GATE_PORT", "11434")))
     parser.add_argument("--backend-port", type=int, default=None)
+    parser.add_argument(
+        "--cosmos-backend-port",
+        type=int,
+        default=int(os.environ["COSMOS_BACKEND_PORT"]) if os.environ.get("COSMOS_BACKEND_PORT") else None,
+    )
     args = parser.parse_args()
     try:
         pin = load_pinned_origin(
@@ -177,6 +197,7 @@ def main() -> None:
         (args.listen_host, args.listen_port),
         OriginHandler,
         backend_port=pin.port,
+        cosmos_backend_port=args.cosmos_backend_port,
         jwks_bytes=jwks,
         jwks_sha256=jwks_sha256,
     )
