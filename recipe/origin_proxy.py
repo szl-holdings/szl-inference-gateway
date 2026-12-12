@@ -171,7 +171,11 @@ def main() -> None:
     parser.add_argument("--listen-host", default=os.environ.get("ORIGIN_GATE_HOST", "127.0.0.1"))
     parser.add_argument("--listen-port", type=int, default=int(os.environ.get("ORIGIN_GATE_PORT", "11434")))
     parser.add_argument("--backend-port", type=int, default=None)
-    parser.add_argument("--cosmos-backend-port", type=int, default=None)
+    parser.add_argument(
+        "--cosmos-backend-port",
+        type=int,
+        default=int(os.environ["COSMOS_BACKEND_PORT"]) if os.environ.get("COSMOS_BACKEND_PORT") else None,
+    )
     args = parser.parse_args()
     try:
         pin = load_pinned_origin(
