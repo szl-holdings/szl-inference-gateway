@@ -7,12 +7,13 @@ The authenticated backend route is `POST /v1/cosmos/generate`. It must use
 the existing signed PAYMENT-CONTEXT and replay protections. A model alias,
 public Space status, or free VRAM reading cannot establish readiness.
 
-The readiness decision requires all three measured facts.
+The readiness decision requires all measured facts.
 
-1. The backend health check passes.
+1. The backend health check is the boolean value `true`.
 2. The exact Cosmos model ID appears in the served model registry.
-3. A dedicated GPU lease receipt names the Cosmos owner and GPU UUID.
+3. The served registry maps that model ID to the pinned Hub revision.
+4. A lease receipt has `state=LEASED`, `owner=cosmos`,
+   `dedicated=true`, `busy=false`, and a non-empty GPU UUID string.
 
-The profile helper returns HOLD when any fact is absent. It does not start a
-server, bypass payment authorization, or treat a shared GPU as a dedicated
-lease.
+Missing, malformed, shared, or busy evidence returns `HOLD`. The profile helper
+does not start a server, bypass payment authorization, or promote a shared GPU.
