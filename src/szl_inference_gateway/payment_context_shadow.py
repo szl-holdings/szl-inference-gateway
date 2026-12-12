@@ -31,6 +31,7 @@ PAID_URLS = frozenset(
     {
         AUDIENCE_HOST + "/v1/chat/completions",
         AUDIENCE_HOST + "/v1/completions",
+        AUDIENCE_HOST + "/v1/cosmos/generate",
     }
 )
 EXACT_AMOUNT_ATOMIC = "20000"
