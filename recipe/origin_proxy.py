@@ -61,7 +61,7 @@ class OriginHandler(BaseHTTPRequestHandler):
             safe_path = "/v1/chat/completions"
             pin = self.server.pin
         elif path == "/v1/cosmos/generate":
-            safe_path = "/v1/cosmos/generate"
+            safe_path = "/generate"
             pin = self.server.cosmos_pin
             if pin is None:
                 self._deny("COSMOS_BACKEND_UNCONFIGURED", 503)
@@ -129,7 +129,7 @@ class OriginHandler(BaseHTTPRequestHandler):
         gate = authorize_payment_context(
             self.headers,
             method="POST",
-            path=safe_path,
+            path=self.path,
             now_unix=int(time.time()),
             jwks_bytes=self.server.jwks_bytes,
             expected_jwks_sha256=self.server.jwks_sha256,
