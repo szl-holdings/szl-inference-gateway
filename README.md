@@ -80,3 +80,11 @@ This repository documents the source-owned gateway and separately distinguishes 
 ## License
 
 Apache-2.0 (see [LICENSE](LICENSE)). Third-party components used by deployments of this recipe: llama.cpp (MIT, PrismML-Eng fork build), cloudflared (Cloudflare), and the Ternary-Bonsai-2-27B model weights, which carry their own license on the [Hugging Face Hub](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf).
+
+
+## Published releases (PyPI alignment)
+
+- `szl-inference-gateway` **0.1.0** on PyPI: <https://pypi.org/project/szl-inference-gateway/>
+  - `szl_inference_gateway-0.1.0-py3-none-any.whl` sha256 `4d26f772067f66bf8e273025b65ddeac05ece11fbe7a53a40faebae48e6ea81c`
+  - `szl_inference_gateway-0.1.0.tar.gz` sha256 `23ded6fb282326682f2b7edb522aa32887732402f7372c4c07ff60ea15746689`
+- The SZL evidence-core schemas (receipt/verdict/lineage formats) are published for consumers and auditors at <https://huggingface.co/datasets/SZLHOLDINGS/szl-evidence-schemas>.
