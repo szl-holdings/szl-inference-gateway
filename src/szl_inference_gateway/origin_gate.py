@@ -22,6 +22,7 @@ from .payment_context_shadow import (
 
 _RESOURCE_BY_PATH = {
     "/v1/chat/completions": "https://inference.a-11-oy.com/v1/chat/completions",
+    "/v1/cosmos/generate": "https://inference.a-11-oy.com/v1/cosmos/generate",
 }
 
 
