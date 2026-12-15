@@ -17,4 +17,4 @@ Open a private security advisory on this repository, or contact the maintainers 
 Report suspected vulnerabilities privately to security@szlholdings.com,
 or via the GitHub private advisory form:
 
-https://github.com/szl-holdings/amaru/security/advisories/new
+https://github.com/szl-holdings/szl-inference-gateway/security/advisories/new
