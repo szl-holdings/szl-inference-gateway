@@ -21,7 +21,7 @@ _HOST_FLAG = re.compile(r"--host\s+(\S+)")
 _TLS_HINT = re.compile(r"--ssl\b|HTTPSConnection|https://127\.0\.0\.1")
 _PORT_TEXT = re.compile(r"[1-9][0-9]{0,4}")
 _LOOPBACK_NAMES = frozenset({"localhost", "localhost.localdomain"})
-_ALLOWED_PATHS = frozenset({"/health", "/v1/models", "/v1/chat/completions"})
+_ALLOWED_PATHS = frozenset({"/health", "/v1/models", "/v1/chat/completions", "/generate"})
 _BLOCKED = (
     ipaddress.ip_network("0.0.0.0/8"),
     ipaddress.ip_network("10.0.0.0/8"),
@@ -100,6 +100,8 @@ def vetted_literal_path(method: str, raw_target: str) -> str | None:
         return "/v1/models"
     if method == "POST" and raw_target == "/v1/chat/completions":
         return "/v1/chat/completions"
+    if method == "POST" and raw_target == "/v1/cosmos/generate":
+        return "/generate"
     return None
 
 
@@ -118,6 +120,8 @@ def build_pinned_url(pin: PinnedOrigin, method: str, raw_target: str) -> str:
         path = "/v1/models"
     elif literal == "/v1/chat/completions":
         path = "/v1/chat/completions"
+    elif literal == "/generate":
+        path = "/generate"
     else:
         raise OriginRejected("PATH_REJECTED")
     return urlunparse((pin.scheme, f"{pin.host}:{pin.port}", path, "", "", ""))
