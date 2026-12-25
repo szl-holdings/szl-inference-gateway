@@ -37,6 +37,38 @@ def test_pin_file(tmp_path):
             catalog.OllamaCatalog.load(str(path))
 
 
+def test_nemotron_cutover_requires_new_cloud_tag_and_pin(monkeypatch):
+    current = "nemotron-3.5-super:cloud"
+    retired = "nemotron-3-ultra:cloud"
+    assert {name for name, pin in catalog.PLACEMENT.items() if pin == catalog.CLOUD} == {
+        "kimi-k3.1-pro:cloud", current,
+    }
+    stale = pins()
+    stale[retired] = stale.pop(current)
+    with pytest.raises(OriginConfigError, match="OLLAMA_CATALOG_PINS_INVALID"):
+        catalog.OllamaCatalog(stale)
+
+    profile = catalog.OllamaCatalog(pins())
+    request = json.dumps({"model": current}).encode()
+    rows = tags(catalog.CLOUD)
+    target = next(row for row in rows if row["name"] == current)
+    monkeypatch.setattr(catalog, "_tags", lambda pin: rows if pin == catalog.CLOUD else tags(pin))
+    assert profile.chat_origin(request) == catalog.CLOUD
+
+    target["remote_model"] = "nemotron-3-ultra"
+    with pytest.raises(catalog.CatalogError, match="OLLAMA_MODEL_ORIGIN_MISMATCH"):
+        profile.chat_origin(request)
+    target["remote_model"] = "nemotron-3.5-super"
+    target["digest"] = "0" * 64
+    with pytest.raises(catalog.CatalogError, match="OLLAMA_MODEL_PIN_UNAVAILABLE"):
+        profile.chat_origin(request)
+    rows.remove(target)
+    with pytest.raises(catalog.CatalogError, match="OLLAMA_MODEL_PIN_UNAVAILABLE"):
+        profile.models()
+    with pytest.raises(catalog.CatalogError, match="OLLAMA_MODEL_PIN_UNAVAILABLE"):
+        profile.chat_origin(request)
+
+
 def test_advertised_catalog_must_be_complete_and_exact(monkeypatch):
     profile = catalog.OllamaCatalog(pins())
     monkeypatch.setattr(catalog, "_tags", tags)
@@ -68,6 +100,8 @@ def test_source_and_creation_metadata(monkeypatch, pin, fields, reason):
 
 
 @pytest.mark.parametrize("body,status", [
+    (b'{"model":"nemotron-3-ultra:cloud"}', 404),
+    (b'{"model":"nemotron-3.5-super"}', 404),
     (b"{}", 404), (b'{"model":"other"}', 404), (b"[]", 400),
     (b'{"model":"llama3.1:8b","MODEL":"other"}', 400),
     (b'{"model":"llama3.1:8b","model":"other"}', 400),

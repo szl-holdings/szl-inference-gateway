@@ -18,7 +18,7 @@ PLACEMENT = {
     "qwen2.5-coder:32b": LOCAL,
     "kimi-k3.1-pro:cloud": CLOUD,
     "qwen3:4b-instruct": LOCAL,
-    "nemotron-3-ultra:cloud": CLOUD,
+    "nemotron-3.5-super:cloud": CLOUD,
     "ministral-3:3b": LOCAL,
     "Qwen/Qwen2.5-Coder-1.5B-Instruct:latest": LOCAL,
     "qwen2.5-coder:1.5b": LOCAL,

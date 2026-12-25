@@ -7,7 +7,7 @@ Its local socket serves six exact model IDs. Its cloud socket serves two.
 | Backend socket in the origin's private network namespace | Exact model IDs |
 | --- | --- |
 | `127.0.0.1:11435` | `qwen2.5-coder:32b`, `qwen3:4b-instruct`, `ministral-3:3b`, `Qwen/Qwen2.5-Coder-1.5B-Instruct:latest`, `qwen2.5-coder:1.5b`, `llama3.1:8b` |
-| `127.0.0.1:11436` | `kimi-k3.1-pro:cloud`, `nemotron-3-ultra:cloud` |
+| `127.0.0.1:11436` | `kimi-k3.1-pro:cloud`, `nemotron-3.5-super:cloud` |
 
 Set `ORIGIN_OLLAMA_CATALOG_FILE` or pass `--ollama-catalog` to
 `recipe/origin_proxy.py`. Supply a UTF-8 JSON object mapping **each exact ID**
@@ -35,3 +35,19 @@ account admission and payment settlement independently if required. A private
 test signer can qualify software behavior only. Use the [payment gate
 procedure](PAYMENT_CONTEXT_GATE.md) for the operator-controlled production
 JWKS file and independently approved pin.
+
+## Nemotron 3.5 cutover
+
+The earlier eight-model staging check used the catalog in `77c4895`, including
+`nemotron-3-ultra:cloud`. It does not qualify the replacement. Before
+switching profiles, verify that the private cloud daemon lists exactly one
+`nemotron-3.5-super:cloud` entry in `/api/tags`, with remote model
+`nemotron-3.5-super`, provider `https://ollama.com`, and the independently
+approved manifest digest. A successful direct chat or `/api/show` response
+alone cannot establish that pin.
+
+Replace the retired entry in the eight-key pin file using the newly approved
+digest. Restart the proxy in staging, check `/health` and `/v1/models`, and
+repeat the signed chat test for the new ID before deployment. The old pin
+file fails startup. An absent or mismatched tag blocks catalog readiness
+and requests for that model. The proxy never substitutes Ultra.
