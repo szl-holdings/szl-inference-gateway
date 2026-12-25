@@ -24,6 +24,8 @@ from szl_inference_gateway.origin_allowlist import (  # noqa: E402
 )
 from szl_inference_gateway.origin_gate import ReplayCache, authorize_payment_context  # noqa: E402
 
+from szl_inference_gateway.cosmos_wire import checked_response, parse_request  # noqa: E402
+
 MESSAGE_LIMIT = 1_048_576
 
 
@@ -91,6 +93,18 @@ class OriginHandler(BaseHTTPRequestHandler):
                 self._deny("BACKEND_RESPONSE_TOO_LARGE", 502)
                 return
             content_type = response.getheader("Content-Type", "application/json")
+            if safe_path == "/generate":
+                if response.status != 200:
+                    self._deny("COSMOS_BACKEND_UNAVAILABLE", 503)
+                    return
+                try:
+                    if content_type.split(";", 1)[0].strip().lower() != "application/json":
+                        raise ValueError("invalid media")
+                    payload = checked_response(payload)
+                except ValueError:
+                    self._deny("COSMOS_RESPONSE_UNVERIFIED", 502)
+                    return
+                content_type = "application/json"
             self._send(response.status, payload, content_type)
         except (OSError, TimeoutError):
             self._deny("BACKEND_UNAVAILABLE", 503)
@@ -138,6 +152,18 @@ class OriginHandler(BaseHTTPRequestHandler):
         if gate["inference_forward_authorized"] is not True:
             self._deny(gate["reason"] or "PAYMENT_CONTEXT_DENIED")
             return
+        if safe_path == "/v1/cosmos/generate":
+            if self.server.cosmos_pin is None:
+                self._deny("COSMOS_BACKEND_UNCONFIGURED", 503)
+                return
+            if self.headers.get_content_type() != "application/json":
+                self._deny("COSMOS_JSON_REQUIRED", 415)
+                return
+            try:
+                parse_request(body)
+            except ValueError:
+                self._deny("COSMOS_INPUT_INVALID", 400)
+                return
         self._backend("POST", safe_path, body)
 
     def log_message(self, *_args) -> None:
@@ -154,6 +180,11 @@ class OriginServer(ThreadingHTTPServer):
             env_port=None,
             entrypoint=Path(__file__).resolve().parent / "entrypoint.sh",
         )
+        if cosmos_backend_port is not None and (
+            type(cosmos_backend_port) is not int or not 1024 <= cosmos_backend_port <= 65535
+            or cosmos_backend_port in (address[1], pin.port)
+        ):
+            raise OriginConfigError("COSMOS_BACKEND_PORT_INVALID")
         super().__init__(address, handler)
         self.pin = pin
         self.backend_port = pin.port
