@@ -1,6 +1,6 @@
 # SZL Inference Gateway
 
-Source and public posture checks for the **x402-metered inference gateway** on SaladCloud GPUs. The boot recipe now places a fail-closed signed PAYMENT-CONTEXT origin gate in front of llama-server. Per-request admission is granted only after Ed25519 JWT, exact-route, timing, amount, pinned-JWKS and replay checks pass. Live deployment evidence remains separate from this source contract.
+Source and public posture checks for the **x402-metered inference gateway**, deployed on **forever-home** (local RTX PRO 6000 Blackwell), reached over Tailscale. The boot recipe now places a fail-closed signed PAYMENT-CONTEXT origin gate in front of llama-server. Per-request admission is granted only after Ed25519 JWT, exact-route, timing, amount, pinned-JWKS and replay checks pass. Live deployment evidence remains separate from this source contract.
 
 ## Historical public reachability observation (2026-11-15; not current release admission)
 
@@ -23,7 +23,7 @@ Cloudflare zone (a-11-oy.com)
    |- x402 monetization worker (zone-wide; payment challenge on POST routes)
    |- Cloudflare Tunnel (cloudflared; tunnel token at runtime, never committed)
           v
-SaladCloud GPU container (RTX 4090-class)
+forever-home GPU host (local RTX PRO 6000 Blackwell, over Tailscale)
    |- origin proxy (:11434; signed PAYMENT-CONTEXT gate)
    |- llama-server (:11435 loopback only; PrismML-Eng fork, CUDA 12.8)
    |     model: Ternary-Bonsai-2-27B-PQ2_0 (7,206,168,928 bytes, from the Hugging Face Hub)
@@ -37,7 +37,7 @@ Mainline llama.cpp (b12359 at the time of the cutover) cannot load the `PQ2_0` q
 
 ## Deploy
 
-1. Create a SaladCloud container: GPU class >= RTX 4090, instance storage >= 12 GB. Instance storage persists across config-roll restarts, so the 7.2 GB model downloads once.
+1. Use the forever-home host (local RTX PRO 6000 Blackwell), reached over Tailscale. Keep the 7.2 GB model file on local disk so it is downloaded once and reused across restarts.
 2. Set runtime secrets `CLOUDFLARED_TOKEN`, `PAYMENT_CONTEXT_JWKS_FILE` and `PAYMENT_CONTEXT_JWKS_SHA256`. The JWKS file must be injected by the platform and its digest must be independently recorded. **Never commit tokens, keys or JWKS bytes**.
 3. Container command: `bash -lc recipe/entrypoint.sh`.
 

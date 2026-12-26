@@ -27,8 +27,8 @@ profile to its separately approved, nonzero Ollama manifest SHA-256
 destinations. The process reads the file at startup. A profile option
 without a pin file is invalid. Mount the file read-only and provision private
 loopback backends outside this proxy. No catalog file and no profile option
-continues to use the existing single llama.cpp backend; the Salad boot
-recipe remains unchanged.
+continues to use the existing single llama.cpp backend; the forever-home
+boot recipe remains unchanged.
 
 `GET /v1/models` returns all exact IDs of the selected profile with their
 modification timestamps and manifest digests only when every required tag
