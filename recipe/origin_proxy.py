@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,6 +17,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from szl_inference_gateway.ollama_catalog import MAX_ACTIVE_CATALOG_OPERATIONS, check_backend_health  # noqa: E402
 from szl_inference_gateway.origin_allowlist import (  # noqa: E402
     OriginConfigError,
     PinnedOrigin,
@@ -131,22 +133,21 @@ class OriginHandler(BaseHTTPRequestHandler):
         pin = self.server.pin
         ready = False
         reason = "BACKEND_UNAVAILABLE"
-        if pin.scheme == "http" and pin.host == "127.0.0.1" and type(pin.port) is int:
-            conn = http.client.HTTPConnection("127.0.0.1", pin.port, timeout=5)
-            try:
-                conn.request("GET", "/health", headers={"Connection": "close"})
-                response = conn.getresponse()
-                payload = response.read(MESSAGE_LIMIT + 1)
-                if response.status == 200 and len(payload) <= MESSAGE_LIMIT:
-                    ready = True
-                else:
-                    reason = "BACKEND_NOT_READY"
-            except (OSError, http.client.HTTPException):
-                ready = False
-            finally:
-                conn.close()
-        else:
+        if pin != LOCAL:
             reason = "ORIGIN_NOT_ALLOWLISTED"
+        elif not self.server.health_slots.acquire(blocking=False):
+            reason = "BACKEND_PROBE_BUSY"
+        else:
+            try:
+                check_backend_health(pin)
+                ready = True
+            except CatalogError as exc:
+                if exc.reason == "BACKEND_NOT_READY":
+                    reason = exc.reason
+                elif exc.reason == "OLLAMA_CATALOG_DEADLINE":
+                    reason = "BACKEND_PROBE_DEADLINE"
+            finally:
+                self.server.health_slots.release()
         body = {
             "status": "ok" if ready else "not_ready",
             "scope": "backend_health_only",
@@ -300,6 +301,7 @@ class OriginServer(ThreadingHTTPServer):
             if (pin != LOCAL or address[1] in (LOCAL.port, CLOUD.port)
                     or cosmos_backend_port in (LOCAL.port, CLOUD.port)):
                 raise OriginConfigError("OLLAMA_CATALOG_PORT_CONFLICT")
+        self.health_slots = threading.BoundedSemaphore(MAX_ACTIVE_CATALOG_OPERATIONS)
         self.ollama_catalog = ollama_catalog
         super().__init__(address, handler)
         self.pin = pin
