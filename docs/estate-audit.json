@@ -5,7 +5,7 @@
     "loop_level": 1
   },
   "estate_context": {
-    "purpose_domain": "x402-metered inference gateway on SaladCloud GPUs, with fail-closed signed PAYMENT-CONTEXT origin admission before llama-server and live deployment evidence separate from the source contract",
+    "purpose_domain": "x402-metered inference gateway on forever-home (local RTX PRO 6000 Blackwell) over Tailscale, with fail-closed signed PAYMENT-CONTEXT origin admission before llama-server and live deployment evidence separate from the source contract",
     "baseline_commit": "66efc31666e4f27eb0507a76c9f632605854630c",
     "leader_profiles": [
       {
