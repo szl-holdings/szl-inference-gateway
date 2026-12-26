@@ -23,3 +23,26 @@ not relay upstream content. A payment context is consumed before input
 validation, so a rejected request cannot be retried with the same context.
 The integration test uses an ephemeral issuer and an isolated loopback fixture.
 No test provides deployment, real generation or lease evidence.
+
+## Private receiver
+
+The Ray Serve builder is `szl_inference_gateway.cosmos_worker:application`.
+Use the reviewed private environment with Ray Serve, Starlette, Pillow,
+PyTorch, Accelerate and Transformers supporting Qwen3-VL. Keep the Ray HTTP
+proxy on 127.0.0.1, route prefix /, in the same isolated network namespace
+as the signed origin. Point COSMOS_BACKEND_PORT at that private listener.
+Never publish the receiver or Ray dashboard. Without isolation the receiver
+must stay stopped because only the origin verifies payment.
+
+Prestage the exact model and processor in the trusted Hub cache. Loading is
+offline, without remote code. Only one GPU is visible in this replica.
+The scheduler supplies a root-owned read-only /run/szl/cosmos/lease.json in a
+trusted directory. The five profile fields are supplemented with a lease_id
+and integer issued_at and expires_at UTC seconds. Renew within 300 seconds
+using the same lease ID. Changing the reservation requires a new replica.
+The scheduler must isolate and reclaim the GPU on lease loss. The receiver
+checks admission before model loading, before and after generation and
+rejects substitutions, animation and oversized decoded images.
+A missing lease or runtime is a deployment hold. Offline contract tests do
+not authorize traffic. Real GPU inference and an authenticated generation
+receipt remain required.
