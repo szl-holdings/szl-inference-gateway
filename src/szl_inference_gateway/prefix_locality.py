@@ -152,6 +152,8 @@ def kv_cap_record(
 ) -> dict:
     """Whole-process cap check. Prefix reuse is never credited. Unknown inputs => HOLD."""
     out = {"cap_bytes": cap_bytes, "cap_scope": "whole_process", "prefix_reuse_credited": False}
+    if not _bytes(cap_bytes) or cap_bytes == 0:
+        return {**out, "cap_bytes": None, "state": "HOLD", "reason": "CAP_INVALID"}
     b_token = kv_token_bytes(layers, kv_heads, head_dim, kv_dtype)
     if b_token is None:
         return {**out, "state": "HOLD", "reason": "KV_SHAPE_INVALID"}
@@ -179,7 +181,11 @@ def _lease_window_ok(lease: object, now: object) -> tuple[bool, str]:
     start, end = lease.get("issued_at"), lease.get("expires_at")
     if type(start) is not int or type(end) is not int or not isinstance(now, (int, float)) or isinstance(now, bool):
         return False, "LEASE_WINDOW_INVALID"
-    if not math.isfinite(float(now)):
+    try:
+        now_f = float(now)
+    except OverflowError:
+        return False, "LEASE_WINDOW_INVALID"
+    if not math.isfinite(now_f):
         return False, "LEASE_WINDOW_INVALID"
     if end - start > MAX_LEASE_SECONDS or end <= start:
         return False, "LEASE_WINDOW_INVALID"

@@ -273,3 +273,26 @@ def test_shadow_hook_does_not_bypass_payment_gate(proxy_pair, monkeypatch, tmp_p
     status, _ = _ask(client, proxy.server_address[1], "POST", "/v1/chat/completions", b"{}", {"Connection": "close"})
     assert status == 403
     assert backend.seen == []
+
+
+def test_invalid_cap_holds():
+    kw = dict(layers=2, kv_heads=1, head_dim=64, kv_dtype="fp16", tokens_per_request=10)
+    for cap in (float("inf"), -1, 0, True, "28"):
+        r = pl.kv_cap_record(weights_bytes=1, workspace_bytes=1, reserve_bytes=1, cap_bytes=cap, **kw)
+        assert r["state"] == "HOLD" and r["reason"] == "CAP_INVALID"
+
+
+def test_huge_now_holds_instead_of_raising():
+    r = pl.lease_deadline_admission(ready(), lease(), observation(), now=10**1000)
+    assert r["state"] == "HOLD"
+
+
+def test_shadow_fifo_does_not_stall_forward(proxy_pair, monkeypatch, tmp_path):
+    import os
+    proxy, backend, dials, token, client = proxy_pair
+    fifo = tmp_path / "obs.fifo"
+    os.mkfifo(fifo)
+    monkeypatch.setenv("ORIGIN_PREFIX_LOCALITY_SHADOW_FILE", str(fifo))
+    status, _ = _paid(proxy_pair)
+    assert status == 200
+    assert len(backend.seen) == 1

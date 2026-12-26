@@ -219,8 +219,17 @@ class OriginHandler(BaseHTTPRequestHandler):
         try:
             from szl_inference_gateway.prefix_locality import shadow_observe
 
-            with open(path, "rb") as handle:
-                observation = json.loads(handle.read(MESSAGE_LIMIT + 1))
+            # Non-blocking open plus a regular-file check: a FIFO or device
+            # must never stall the request before the forward.
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                import stat
+
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return
+                observation = json.loads(os.read(fd, MESSAGE_LIMIT + 1))
+            finally:
+                os.close(fd)
             shadow_observe(observation, getattr(self.server, "prefix_locality_sink", None))
         except Exception:
             pass
