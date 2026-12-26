@@ -5,13 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "szl-inference-gateway"
 version = "0.1.0"
-description = "SZL Inference Gateway: the x402-metered SaladCloud inference gateway behind inference.a-11-oy.com - boot recipe, supervision, and a fail-closed posture probe."
+description = "SZL Inference Gateway: the x402-metered inference gateway behind inference.a-11-oy.com - boot recipe, supervision, and a fail-closed posture probe."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Stephen Lutar", email = "stephen@szlholdings.com" }]
-keywords = ["governed-ai", "szl-holdings", "inference", "x402", "llama-cpp", "saladcloud", "cloudflare", "monetization"]
+keywords = ["governed-ai", "szl-holdings", "inference", "x402", "llama-cpp", "cloudflare", "monetization"]
 classifiers = [
   "Intended Audience :: Developers",
   "Operating System :: OS Independent",

@@ -205,7 +205,25 @@ class OriginHandler(BaseHTTPRequestHandler):
             except ValueError:
                 self._deny("COSMOS_INPUT_INVALID", 400)
                 return
+        self._shadow_observe(body)
         self._backend("POST", safe_path, body)
+
+    def _shadow_observe(self, body: bytes) -> None:
+        # Observer-only prefix-locality record. Disabled unless a local
+        # observation file is configured; its result is never read by
+        # authorization, routing, backend choice, or the single forward, and
+        # any failure is swallowed so proxy behaviour is unchanged.
+        path = os.environ.get("ORIGIN_PREFIX_LOCALITY_SHADOW_FILE")
+        if not path:
+            return
+        try:
+            from szl_inference_gateway.prefix_locality import shadow_observe
+
+            with open(path, "rb") as handle:
+                observation = json.loads(handle.read(MESSAGE_LIMIT + 1))
+            shadow_observe(observation, getattr(self.server, "prefix_locality_sink", None))
+        except Exception:
+            pass
 
     def log_message(self, *_args) -> None:
         if os.environ.get("ORIGIN_GATE_VERBOSE") == "1":
