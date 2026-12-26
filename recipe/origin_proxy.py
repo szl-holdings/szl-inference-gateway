@@ -23,7 +23,11 @@ from szl_inference_gateway.origin_allowlist import (  # noqa: E402
     load_pinned_origin,
 )
 from szl_inference_gateway.ollama_catalog import CLOUD, LOCAL, MIXED, PROFILES, CatalogError, OllamaCatalog  # noqa: E402
-from szl_inference_gateway.origin_gate import ReplayCache, authorize_payment_context  # noqa: E402
+from szl_inference_gateway.origin_gate import (  # noqa: E402
+    ReplayCache,
+    authorize_payment_context,
+    load_origin_gate_secret,
+)
 
 from szl_inference_gateway.cosmos_wire import checked_response, parse_request  # noqa: E402
 
@@ -169,6 +173,15 @@ class OriginHandler(BaseHTTPRequestHandler):
         else:
             self._deny("ROUTE_NOT_EXPOSED", 404)
             return
+        # Ambiguous framing is rejected before any body byte is hashed: a
+        # chunked or transfer-encoded body is never reconstructed here.
+        if self.headers.get_all("Transfer-Encoding"):
+            self._deny("REQUEST_BODY_AMBIGUOUS", 400)
+            return
+        lengths = self.headers.get_all("Content-Length") or []
+        if len(lengths) > 1 or (lengths and "," in lengths[0]):
+            self._deny("REQUEST_LENGTH_INVALID", 400)
+            return
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -189,6 +202,8 @@ class OriginHandler(BaseHTTPRequestHandler):
             jwks_bytes=self.server.jwks_bytes,
             expected_jwks_sha256=self.server.jwks_sha256,
             replay_cache=self.server.replay_cache,
+            body=body,
+            origin_gate_secret=load_origin_gate_secret(),
         )
         if gate["inference_forward_authorized"] is not True:
             self._deny(gate["reason"] or "PAYMENT_CONTEXT_DENIED")

@@ -10,11 +10,13 @@ import jwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from origin_binding_helper import SECRET, sign_binding
 from szl_inference_gateway.origin_gate import ReplayCache, authorize_payment_context
 
 NOW = 1_800_000_000
 RESOURCE = "https://inference.a-11-oy.com/v1/chat/completions"
 PATH = "/v1/chat/completions"
+BODY = b'{"model":"x"}'
 
 
 def _b64(raw: bytes) -> str:
@@ -62,7 +64,8 @@ def _evidence() -> tuple[str, bytes, str]:
 def test_valid_context_is_authorized_once() -> None:
     token, jwks, pin = _evidence()
     cache = ReplayCache()
-    headers = {"payment-context": token}
+    body = b'{"model":"x"}'
+    headers = sign_binding({"payment-context": token}, path=PATH, body=BODY, timestamp=NOW)
     first = authorize_payment_context(
         headers,
         method="POST",
@@ -71,6 +74,8 @@ def test_valid_context_is_authorized_once() -> None:
         jwks_bytes=jwks,
         expected_jwks_sha256=pin,
         replay_cache=cache,
+        body=BODY,
+        origin_gate_secret=SECRET,
     )
     second = authorize_payment_context(
         headers,
@@ -80,6 +85,8 @@ def test_valid_context_is_authorized_once() -> None:
         jwks_bytes=jwks,
         expected_jwks_sha256=pin,
         replay_cache=cache,
+        body=BODY,
+        origin_gate_secret=SECRET,
     )
     assert first["state"] == "PAYMENT_CONTEXT_AUTHORIZED"
     assert first["inference_forward_authorized"] is True
@@ -98,6 +105,8 @@ def test_missing_context_and_unapproved_route_are_held() -> None:
         jwks_bytes=jwks,
         expected_jwks_sha256=pin,
         replay_cache=cache,
+        body=BODY,
+        origin_gate_secret=SECRET,
     )
     wrong_route = authorize_payment_context(
         {"PAYMENT-CONTEXT": "not-used"},
@@ -107,6 +116,8 @@ def test_missing_context_and_unapproved_route_are_held() -> None:
         jwks_bytes=jwks,
         expected_jwks_sha256=pin,
         replay_cache=cache,
+        body=BODY,
+        origin_gate_secret=SECRET,
     )
     assert missing["reason"] == "PAYMENT_CONTEXT_MISSING_OR_INVALID"
     assert wrong_route["reason"] == "COMPUTE_ROUTE_NOT_APPROVED"

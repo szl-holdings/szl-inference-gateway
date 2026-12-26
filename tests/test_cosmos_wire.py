@@ -18,6 +18,7 @@ from szl_inference_gateway.cosmos_wire import parse_request, checked_response
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "recipe"))
 import origin_proxy
+from origin_binding_helper import sign_binding
 
 PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 INPUT = dict(image_b64=PNG, prompt="Describe this pixel", max_new_tokens=16)
@@ -91,9 +92,10 @@ def test_authenticated_generation_and_replay():
         def ask(token, data=INPUT):
             conn = http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=3)
             try:
-                conn.request("POST", COSMOS_ROUTE, raw(data), {
-                    "Payment-Context": token, "Content-Type": "application/json", "Connection": "close",
-                })
+                headers = {"Payment-Context": token, "Content-Type": "application/json", "Connection": "close"}
+                if token:
+                    headers = sign_binding(headers, path=COSMOS_ROUTE, body=raw(data))
+                conn.request("POST", COSMOS_ROUTE, raw(data), headers)
                 response = conn.getresponse()
                 return response.status, json.loads(response.read())
             finally:
