@@ -22,7 +22,10 @@ from szl_inference_gateway.origin_allowlist import (  # noqa: E402
     assess_redirect,
     load_pinned_origin,
 )
+from szl_inference_gateway.ollama_catalog import CLOUD, LOCAL, MIXED, PROFILES, CatalogError, OllamaCatalog  # noqa: E402
 from szl_inference_gateway.origin_gate import ReplayCache, authorize_payment_context  # noqa: E402
+
+from szl_inference_gateway.cosmos_wire import checked_response, parse_request  # noqa: E402
 
 MESSAGE_LIMIT = 1_048_576
 
@@ -41,6 +44,8 @@ class OriginHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
+        if status == 503:
+            self.send_header("Retry-After", "1")
         self.end_headers()
         self.wfile.write(payload)
 
@@ -60,6 +65,12 @@ class OriginHandler(BaseHTTPRequestHandler):
         elif path == "/v1/chat/completions":
             safe_path = "/v1/chat/completions"
             pin = self.server.pin
+            if self.server.ollama_catalog is not None:
+                try:
+                    pin = self.server.ollama_catalog.chat_origin(body or b"")
+                except CatalogError as exc:
+                    self._deny(exc.reason, exc.status)
+                    return
         elif path == "/v1/cosmos/generate":
             safe_path = "/generate"
             pin = self.server.cosmos_pin
@@ -72,7 +83,8 @@ class OriginHandler(BaseHTTPRequestHandler):
         if pin.scheme != "http" or pin.host != "127.0.0.1" or type(pin.port) is not int:
             self._deny("ORIGIN_NOT_ALLOWLISTED", 502)
             return
-        conn = http.client.HTTPConnection("127.0.0.1", pin.port, timeout=10)
+        timeout = 180 if self.server.ollama_catalog is not None and safe_path == "/v1/chat/completions" else 10
+        conn = http.client.HTTPConnection("127.0.0.1", pin.port, timeout=timeout)
         try:
             headers = {"Connection": "close"}
             if body is not None:
@@ -90,14 +102,57 @@ class OriginHandler(BaseHTTPRequestHandler):
             if len(payload) > MESSAGE_LIMIT:
                 self._deny("BACKEND_RESPONSE_TOO_LARGE", 502)
                 return
-            content_type = response.getheader("Content-Type", "application/json")
+            if safe_path == "/generate":
+                if response.status != 200:
+                    self._deny("COSMOS_BACKEND_UNAVAILABLE", 503)
+                    return
+                try:
+                    media = response.headers.get_all("Content-Type", [])
+                    if len(media) != 1 or media[0].split(";", 1)[0].strip().lower() != "application/json":
+                        raise ValueError("invalid media")
+                    payload = checked_response(payload)
+                except ValueError:
+                    self._deny("COSMOS_RESPONSE_UNVERIFIED", 502)
+                    return
+                content_type = "application/json"
+            else:
+                content_type = response.getheader("Content-Type", "application/json")
             self._send(response.status, payload, content_type)
-        except (OSError, TimeoutError):
+        except (OSError, http.client.HTTPException):
             self._deny("BACKEND_UNAVAILABLE", 503)
         finally:
             conn.close()
 
     def do_GET(self) -> None:
+        if self.server.ollama_catalog is not None and self.path == "/livez":
+            self._send(*_json(200, {"status": "ok", "scope": "process_only"}))
+            return
+        if self.server.ollama_catalog is not None and self.path in ("/health", "/v1/models", "/readyz"):
+            try:
+                models = self.server.ollama_catalog.models()
+            except CatalogError as exc:
+                if self.path == "/readyz":
+                    self._send(*_json(exc.status, {
+                        "status": "not_ready", "scope": "catalog_metadata_only",
+                        "profile": self.server.ollama_catalog.profile,
+                        "catalog_ready": False,
+                        "execution_qualified": False,
+                        "admission": {"state": "HOLD", "reason": exc.reason},
+                    }))
+                else:
+                    self._deny(exc.reason, exc.status)
+                return
+            if self.path == "/readyz":
+                self._send(*_json(200, {
+                    "status": "ok", "scope": "catalog_metadata_only",
+                    "profile": self.server.ollama_catalog.profile,
+                    "catalog_ready": True,
+                    "execution_qualified": False,
+                    "model_count": len(models["data"]),
+                }))
+            else:
+                self._send(*_json(200, models if self.path == "/v1/models" else {"status": "ok"}))
+            return
         if self.path == "/health":
             self._backend("GET", "/health")
             return
@@ -138,6 +193,18 @@ class OriginHandler(BaseHTTPRequestHandler):
         if gate["inference_forward_authorized"] is not True:
             self._deny(gate["reason"] or "PAYMENT_CONTEXT_DENIED")
             return
+        if safe_path == "/v1/cosmos/generate":
+            if self.server.cosmos_pin is None:
+                self._deny("COSMOS_BACKEND_UNCONFIGURED", 503)
+                return
+            if self.headers.get_content_type() != "application/json":
+                self._deny("COSMOS_JSON_REQUIRED", 415)
+                return
+            try:
+                parse_request(body)
+            except ValueError:
+                self._deny("COSMOS_INPUT_INVALID", 400)
+                return
         self._backend("POST", safe_path, body)
 
     def log_message(self, *_args) -> None:
@@ -145,15 +212,30 @@ class OriginHandler(BaseHTTPRequestHandler):
             super().log_message(*_args)
 
 
+def _checked_text_port(backend_port: int, cosmos_port: int | None, listen_port: int) -> int:
+    """Reject collisions before validating the text port against the deployment recipe."""
+    if cosmos_port is not None and (
+        type(cosmos_port) is not int or not 1024 <= cosmos_port <= 65535
+        or cosmos_port in (listen_port, backend_port)
+    ):
+        raise OriginConfigError("COSMOS_BACKEND_PORT_INVALID")
+    return backend_port
+
+
 class OriginServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, handler, *, backend_port: int, jwks_bytes: bytes, jwks_sha256: str, cosmos_backend_port: int | None = None):
+    def __init__(self, address, handler, *, backend_port: int, jwks_bytes: bytes, jwks_sha256: str, cosmos_backend_port: int | None = None, ollama_catalog: OllamaCatalog | None = None):
         pin = load_pinned_origin(
-            backend_port,
+            _checked_text_port(backend_port, cosmos_backend_port, address[1]),
             env_port=None,
             entrypoint=Path(__file__).resolve().parent / "entrypoint.sh",
         )
+        if ollama_catalog is not None:
+            if (pin != LOCAL or address[1] in (LOCAL.port, CLOUD.port)
+                    or cosmos_backend_port in (LOCAL.port, CLOUD.port)):
+                raise OriginConfigError("OLLAMA_CATALOG_PORT_CONFLICT")
+        self.ollama_catalog = ollama_catalog
         super().__init__(address, handler)
         self.pin = pin
         self.backend_port = pin.port
@@ -176,8 +258,21 @@ def main() -> None:
         type=int,
         default=int(os.environ["COSMOS_BACKEND_PORT"]) if os.environ.get("COSMOS_BACKEND_PORT") else None,
     )
+    parser.add_argument("--ollama-catalog", default=os.environ.get("ORIGIN_OLLAMA_CATALOG_FILE"))
+    parser.add_argument(
+        "--ollama-profile", choices=PROFILES, default=os.environ.get("ORIGIN_OLLAMA_PROFILE"),
+        help="Explicit catalog policy; omitted selects the existing mixed profile with a catalog file.",
+    )
     args = parser.parse_args()
     try:
+        if args.ollama_profile is not None and args.ollama_catalog is None:
+            raise OriginConfigError("OLLAMA_CATALOG_PROFILE_REQUIRES_PINS")
+        catalog = (
+            OllamaCatalog.load(
+                args.ollama_catalog, profile=MIXED if args.ollama_profile is None else args.ollama_profile
+            )
+            if args.ollama_catalog is not None else None
+        )
         pin = load_pinned_origin(
             args.backend_port,
             env_port=os.environ.get("ORIGIN_BACKEND_PORT"),
@@ -198,6 +293,7 @@ def main() -> None:
         OriginHandler,
         backend_port=pin.port,
         cosmos_backend_port=args.cosmos_backend_port,
+        ollama_catalog=catalog,
         jwks_bytes=jwks,
         jwks_sha256=jwks_sha256,
     )
