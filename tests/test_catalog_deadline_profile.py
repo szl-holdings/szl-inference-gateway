@@ -266,6 +266,33 @@ class DeadlineProfileTests(unittest.TestCase):
             for _ in range(catalog.MAX_ACTIVE_CATALOG_OPERATIONS):
                 profile._slots.release()
 
+    def test_overload_refusals_advertise_retry_after(self):
+        profile = catalog.OllamaCatalog(pins(catalog.BLACKWELL_LOCAL_ONLY),
+                                         profile=catalog.BLACKWELL_LOCAL_ONLY)
+        def headers_for(path, method="GET", body=None, headers=None):
+            conn = http.client.HTTPConnection("127.0.0.1", origin.server_address[1], timeout=6)
+            try:
+                conn.request(method, path, body=body, headers=headers or {})
+                response = conn.getresponse()
+                response.read()
+                return response.status, response.getheader("Retry-After")
+            finally:
+                conn.close()
+        with ExitStack() as stack:
+            local = stack.enter_context(running(backend(catalog.LOCAL)))
+            origin = stack.enter_context(running(origin_proxy.OriginServer(
+                ("127.0.0.1", 0), origin_proxy.OriginHandler,
+                backend_port=catalog.LOCAL.port, jwks_bytes=b"{}", jwks_sha256="0" * 64,
+                ollama_catalog=profile,
+            )))
+            self.assertEqual(headers_for("/readyz"), (200, None))
+            local.rows = []
+            self.assertEqual(headers_for("/readyz"), (503, "1"))
+            self.assertEqual(headers_for("/v1/models"), (503, "1"))
+            self.assertEqual(headers_for("/health"), (503, "1"))
+            self.assertEqual(headers_for("/v1/chat/completions", method="POST",
+                                         body=b'{"model":"llama3.1:8b"}'), (403, None))
+
     def test_origin_readiness_and_liveness_are_distinct(self):
         profile = catalog.OllamaCatalog(pins(catalog.BLACKWELL_LOCAL_ONLY),
                                          profile=catalog.BLACKWELL_LOCAL_ONLY)
