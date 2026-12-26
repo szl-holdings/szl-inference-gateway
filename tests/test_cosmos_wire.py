@@ -60,7 +60,8 @@ class Worker(BaseHTTPRequestHandler):
                                   json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
         payload = raw(self.server.reply)
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        for value in self.server.content_types:
+            self.send_header("Content-Type", value)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -86,6 +87,7 @@ def test_authenticated_generation_and_replay():
     ) as proxy:
         worker.calls = []
         worker.reply = OUTPUT
+        worker.content_types = ("application/json",)
         def ask(token, data=INPUT):
             conn = http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=3)
             try:
@@ -111,6 +113,27 @@ def test_authenticated_generation_and_replay():
             worker.reply = OUTPUT | {"fallback": True, "answer": "sensitive upstream data"}
             status, body = ask(issue(age=3))
             assert status == 502 and "sensitive" not in str(body)
+            worker.reply = OUTPUT
+            for age, types in enumerate(((), ("text/plain",), ("application/json", "text/plain")), start=4):
+                worker.content_types = types
+                status, body = ask(issue(age=age))
+                assert status == 502 and body["admission"]["reason"] == "COSMOS_RESPONSE_UNVERIFIED"
+                assert OUTPUT["answer"] not in str(body)
+            worker.content_types = ("application/json; charset=utf-8",)
+            assert ask(issue(age=7)) == (200, OUTPUT)
         finally:
             proxy.shutdown()
             worker.shutdown()
+
+
+@pytest.mark.parametrize("port", [True, "11436", 1023, 65536, 11434, 11435])
+def test_cosmos_rejects_invalid_or_colliding_port_before_bind(monkeypatch, port):
+    def unexpected_bind(*args, **kwargs):
+        pytest.fail("invalid configuration reached socket creation")
+
+    monkeypatch.setattr(ThreadingHTTPServer, "__init__", unexpected_bind)
+    with pytest.raises(origin_proxy.OriginConfigError, match="COSMOS_BACKEND_PORT_INVALID"):
+        origin_proxy.OriginServer(
+            ("127.0.0.1", 11434), origin_proxy.OriginHandler, backend_port=11435,
+            jwks_bytes=b"", jwks_sha256="", cosmos_backend_port=port,
+        )

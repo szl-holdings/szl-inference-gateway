@@ -92,19 +92,21 @@ class OriginHandler(BaseHTTPRequestHandler):
             if len(payload) > MESSAGE_LIMIT:
                 self._deny("BACKEND_RESPONSE_TOO_LARGE", 502)
                 return
-            content_type = response.getheader("Content-Type", "application/json")
             if safe_path == "/generate":
                 if response.status != 200:
                     self._deny("COSMOS_BACKEND_UNAVAILABLE", 503)
                     return
                 try:
-                    if content_type.split(";", 1)[0].strip().lower() != "application/json":
+                    media = response.headers.get_all("Content-Type", [])
+                    if len(media) != 1 or media[0].split(";", 1)[0].strip().lower() != "application/json":
                         raise ValueError("invalid media")
                     payload = checked_response(payload)
                 except ValueError:
                     self._deny("COSMOS_RESPONSE_UNVERIFIED", 502)
                     return
                 content_type = "application/json"
+            else:
+                content_type = response.getheader("Content-Type", "application/json")
             self._send(response.status, payload, content_type)
         except (OSError, TimeoutError):
             self._deny("BACKEND_UNAVAILABLE", 503)
@@ -171,20 +173,25 @@ class OriginHandler(BaseHTTPRequestHandler):
             super().log_message(*_args)
 
 
+def _checked_text_port(backend_port: int, cosmos_port: int | None, listen_port: int) -> int:
+    """Reject collisions before validating the text port against the deployment recipe."""
+    if cosmos_port is not None and (
+        type(cosmos_port) is not int or not 1024 <= cosmos_port <= 65535
+        or cosmos_port in (listen_port, backend_port)
+    ):
+        raise OriginConfigError("COSMOS_BACKEND_PORT_INVALID")
+    return backend_port
+
+
 class OriginServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address, handler, *, backend_port: int, jwks_bytes: bytes, jwks_sha256: str, cosmos_backend_port: int | None = None):
         pin = load_pinned_origin(
-            backend_port,
+            _checked_text_port(backend_port, cosmos_backend_port, address[1]),
             env_port=None,
             entrypoint=Path(__file__).resolve().parent / "entrypoint.sh",
         )
-        if cosmos_backend_port is not None and (
-            type(cosmos_backend_port) is not int or not 1024 <= cosmos_backend_port <= 65535
-            or cosmos_backend_port in (address[1], pin.port)
-        ):
-            raise OriginConfigError("COSMOS_BACKEND_PORT_INVALID")
         super().__init__(address, handler)
         self.pin = pin
         self.backend_port = pin.port
