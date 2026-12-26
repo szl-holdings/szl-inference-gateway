@@ -23,3 +23,5 @@ and never reach llama-server.
 The source gate establishes per-request inference admission. Operators still
 need deployment-level negative tests and key-custody review before treating
 a live endpoint as independently verified.
+
+The [split Ollama text origin](SPLIT_OLLAMA_ORIGIN.md) uses the same protected chat route for eight digest-pinned model IDs across two fixed loopback backends.
