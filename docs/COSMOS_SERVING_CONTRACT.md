@@ -5,3 +5,44 @@ The origin proxy exposes `POST /v1/cosmos/generate` only when the request has th
 The request is forwarded to a separately pinned loopback Ray Serve port from `COSMOS_BACKEND_PORT`. The backend contract is the Cosmos framework Ray Serve API at `/generate`. The port is optional for existing text deployments and a missing port returns `503 COSMOS_BACKEND_UNCONFIGURED`.
 
 The served model must be `SZLHOLDINGS/cosmos3-nano-vlm-forge-run2@63ca28e1c5a82a14a0213d650ae723039e435eab`. A model listing, Space HTTP status, or shared GPU free memory does not qualify the service. A dedicated lease receipt and an authenticated bounded generation receipt are required before production promotion.
+
+## Bounded generation
+
+After payment authorization the origin requires application/json containing only
+`image_b64` (canonical base64 PNG or JPEG up to 640 KiB decoded), a trimmed
+nonempty `prompt` of at most 1024 characters and an integer `max_new_tokens`
+from 1 through 48. The worker must decode the image under a pixel limit and
+enforce the requested generation budget. The origin checks the file signature
+and size before forwarding. The request contains no remote media reference.
+
+The loopback backend returns HTTP 200 application/json with only `model`,
+`revision`, `answer`, and `fallback`. The first two must match the immutable
+profile and the answer must be nonempty and at most 4096 characters.
+Only the JSON boolean false is accepted for fallback. Rejected responses do
+not relay upstream content. A payment context is consumed before input
+validation, so a rejected request cannot be retried with the same context.
+The integration test uses an ephemeral issuer and an isolated loopback fixture.
+No test provides deployment, real generation or lease evidence.
+
+## Private receiver
+
+The Ray Serve builder is `szl_inference_gateway.cosmos_worker:application`.
+Use the reviewed private environment with Ray Serve, Starlette, Pillow,
+PyTorch, Accelerate and Transformers supporting Qwen3-VL. Keep the Ray HTTP
+proxy on 127.0.0.1, route prefix /, in the same isolated network namespace
+as the signed origin. Point COSMOS_BACKEND_PORT at that private listener.
+Never publish the receiver or Ray dashboard. Without isolation the receiver
+must stay stopped because only the origin verifies payment.
+
+Prestage the exact model and processor in the trusted Hub cache. Loading is
+offline, without remote code. Only one GPU is visible in this replica.
+The scheduler supplies a root-owned read-only /run/szl/cosmos/lease.json in a
+trusted directory. The five profile fields are supplemented with a lease_id
+and integer issued_at and expires_at UTC seconds. Renew within 300 seconds
+using the same lease ID. Changing the reservation requires a new replica.
+The scheduler must isolate and reclaim the GPU on lease loss. The receiver
+checks admission before model loading, before and after generation and
+rejects substitutions, animation and oversized decoded images.
+A missing lease or runtime is a deployment hold. Offline contract tests do
+not authorize traffic. Real GPU inference and an authenticated generation
+receipt remain required.

@@ -122,50 +122,7 @@ fi
 /root/cloudflared tunnel --no-autoupdate run --token "$CLOUDFLARED_TOKEN" > /tmp/cloudflared.log 2>&1 &
 echo $! > /root/cf.pid
 
-# 8. Diagnostic fallback server (recipe/diag.py), parked on the private backend port when llama-server
-#    is down, so health probes get an honest JSON diagnosis instead of a dead port.
-cat > /root/diag.py <<'PYEOF'
-import http.server, json, os, subprocess
-
-def tail(path, n=6000):
-    try:
-        size = os.path.getsize(path)
-        with open(path, "rb") as f:
-            f.seek(max(0, size - n))
-            return f.read().decode("utf-8", "replace")
-    except Exception as e:
-        return "ERR " + repr(e)
-
-class Handler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        try:
-            pid = open("/root/llama.pid").read().strip()
-            alive = bool(pid) and subprocess.run(["kill", "-0", pid], capture_output=True).returncode == 0
-        except Exception:
-            alive = False
-        body = json.dumps({
-            "diag": "v7-fallback", "llama_alive": alive,
-            "model_sz": os.path.getsize("/root/bonsai.gguf") if os.path.exists("/root/bonsai.gguf") else -1,
-            "lane_log": tail("/tmp/lane.log"), "llama_log": tail("/tmp/llama_server.log"),
-            "install_log": tail("/tmp/llama_install.log"), "cudart_log": tail("/tmp/cudart_install.log"),
-            "cf_log": tail("/tmp/cloudflared.log", 1500)}).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *a):
-        pass
-
-try:
-    port = int(os.environ.get("ORIGIN_BACKEND_PORT", "11435"))
-    http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
-except OSError:
-    pass
-PYEOF
-
-# 9. Supervision loop: restart whatever dies, every 30 seconds.
+# 8. Supervision loop: restart whatever dies, every 30 seconds.
 up() { kill -0 "$(cat /root/$1 2>/dev/null)" 2>/dev/null; }
 sleep 30
 while true; do
@@ -181,7 +138,7 @@ while true; do
     echo RETRY_LLAMA_$(date -u +%H:%M:%S) >> /tmp/lane.log
     sleep 25
     if ! up llama.pid; then
-      (sleep 2; ORIGIN_BACKEND_PORT="$ORIGIN_BACKEND_PORT" python3 /root/diag.py >> /tmp/diag_run.log 2>&1) &
+      ORIGIN_BACKEND_PORT="$ORIGIN_BACKEND_PORT" python3 recipe/diag.py >> /tmp/diag_run.log 2>&1 &
       echo $! > /root/diag.pid
     fi
   fi

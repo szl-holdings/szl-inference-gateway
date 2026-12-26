@@ -35,6 +35,7 @@ from szl_inference_gateway.origin_allowlist import (  # noqa: E402
     rejection_for_request_target,
     vetted_literal_path,
 )
+import diag  # noqa: E402
 import origin_proxy  # noqa: E402
 
 RECIPE = ROOT / "recipe" / "entrypoint.sh"
@@ -380,6 +381,15 @@ def test_legitimate_pinned_origin_serves_health_and_models(proxy_pair) -> None:
     assert [item["path"] for item in backend.seen] == ["/health", "/v1/models"]
     assert {item["host"] for item in backend.seen} == {"127.0.0.1:11435"}
     assert dials == [("127.0.0.1", 11435), ("127.0.0.1", 11435)]
+
+
+def test_model_fallback_reports_unavailable_through_proxy(proxy_pair) -> None:
+    proxy, backend, _dials, _token, client = proxy_pair
+    backend.RequestHandlerClass = diag.Handler
+    for path in ("/health", "/v1/models"):
+        status, body = _ask(client, proxy.server_port, "GET", path)
+        assert status == 503
+        assert json.loads(body) == {"error": "model_unavailable"}
 
 
 def test_payment_context_still_gates_paid_route(proxy_pair) -> None:
