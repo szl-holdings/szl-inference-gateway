@@ -6,6 +6,8 @@ import hashlib
 import os
 import sqlite3
 import stat
+import time
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 
@@ -61,7 +63,14 @@ class SQLiteReplayCache:
             raise ValueError("REPLAY_STORE_UNAVAILABLE")
         return row[0]
 
-    def consume(self, token: str, *, now_unix: int) -> None:
+    @staticmethod
+    def _wall_seconds() -> int:
+        return int(time.time())
+
+    def consume(
+        self, token: str, *, now_unix: int,
+        revalidate: Callable[[int], None] | None = None,
+    ) -> None:
         if type(now_unix) is not int or not 0 < now_unix < 2**53:
             raise ValueError("CLOCK_UNAVAILABLE")
         digest = hashlib.sha256(token.encode("utf-8")).digest()
@@ -69,8 +78,15 @@ class SQLiteReplayCache:
             # A failed check, write or commit never returns an authorization.
             # Closing a connection rolls back an uncommitted transaction.
             db.execute("BEGIN IMMEDIATE")
-            if now_unix < self._clock(db):
+            # Request order can differ from reservation order. Only compare
+            # serialized observations to the durable wall-clock high water.
+            request_time = now_unix
+            now_unix = self._wall_seconds()
+            if (type(now_unix) is not int or now_unix >= 2**53
+                    or now_unix < request_time or now_unix < self._clock(db)):
                 raise ValueError("CLOCK_UNAVAILABLE")
+            if now_unix != request_time and revalidate is not None:
+                revalidate(now_unix)
             db.execute("DELETE FROM reservations WHERE expires <= ?", (now_unix,))
             if db.execute("SELECT 1 FROM reservations WHERE digest=?", (digest,)).fetchone():
                 raise ValueError("PAYMENT_CONTEXT_REPLAY")

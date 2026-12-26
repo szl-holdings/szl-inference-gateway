@@ -319,6 +319,7 @@ class OriginServer(ThreadingHTTPServer):
                 raise OriginConfigError("OLLAMA_CATALOG_PORT_CONFLICT")
         self.health_slots = threading.BoundedSemaphore(MAX_ACTIVE_CATALOG_OPERATIONS)
         self.ollama_catalog = ollama_catalog
+        self.replay_cache = ReplayCache() if replay_db is None else SQLiteReplayCache(replay_db)
         super().__init__(address, handler)
         self.pin = pin
         self.backend_port = pin.port
@@ -328,7 +329,6 @@ class OriginServer(ThreadingHTTPServer):
         )
         self.jwks_bytes = jwks_bytes
         self.jwks_sha256 = jwks_sha256
-        self.replay_cache = ReplayCache() if replay_db is None else SQLiteReplayCache(replay_db)
 
 
 def main() -> None:

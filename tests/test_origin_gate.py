@@ -140,7 +140,7 @@ def test_pin_mismatch_is_held() -> None:
     assert result["inference_forward_authorized"] is False
 
 
-def test_durable_gate_denies_replay_and_unavailable_storage(tmp_path):
+def test_durable_gate_denies_replay_and_unavailable_storage(tmp_path, monkeypatch):
     import os
     import pytest
     from szl_inference_gateway.replay_store import SQLiteReplayCache, initialize
@@ -160,6 +160,12 @@ def test_durable_gate_denies_replay_and_unavailable_storage(tmp_path):
             replay_cache=store,
         )
 
+    monkeypatch.setattr(SQLiteReplayCache, "_wall_seconds", staticmethod(lambda: NOW + 101))
+    late = SQLiteReplayCache(str(path))
+    assert authorize(late, token)["reason"] == "TIME_CLAIM_INVALID"
+    monkeypatch.setattr(SQLiteReplayCache, "_wall_seconds", staticmethod(lambda: NOW + 61))
+    assert authorize(late, token)["reason"] == "ORIGIN_GATE_TIMESTAMP_INVALID"
+    monkeypatch.setattr(SQLiteReplayCache, "_wall_seconds", staticmethod(lambda: NOW + 1))
     first = SQLiteReplayCache(str(path))
     assert not authorize(first, "invalid")["inference_forward_authorized"]
     assert authorize(first, token)["inference_forward_authorized"]

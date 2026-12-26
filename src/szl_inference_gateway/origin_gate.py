@@ -23,13 +23,15 @@ import re
 import threading
 import time
 from collections.abc import Mapping
-from typing import Any, Protocol
+from typing import Any
 
 from .payment_context_shadow import (
     MAX_LIFETIME_SECONDS,
     EvidenceHold,
     _check_context,
 )
+
+from .replay_store import SQLiteReplayCache
 
 ORIGIN_GATE_VERSION = "v1"
 ORIGIN_GATE_HEADER = "x-szl-origin-gate"
@@ -48,10 +50,6 @@ _RESOURCE_BY_PATH = {
     "/v1/chat/completions": "https://inference.a-11-oy.com/v1/chat/completions",
     "/v1/cosmos/generate": "https://inference.a-11-oy.com/v1/cosmos/generate",
 }
-
-
-class ReplayStore(Protocol):
-    def consume(self, token: str, *, now_unix: int) -> None: ...
 
 
 class ReplayCache:
@@ -212,7 +210,7 @@ def authorize_payment_context(
     now_unix: int | None = None,
     jwks_bytes: bytes | None,
     expected_jwks_sha256: str | None,
-    replay_cache: ReplayStore,
+    replay_cache: ReplayCache | SQLiteReplayCache,
     tier_table: Mapping[str, frozenset[str]] | None = None,
     body: bytes | None = None,
     origin_gate_secret: bytes | None = None,
@@ -234,24 +232,32 @@ def authorize_payment_context(
                 # amounts is not admitted, never permissive (fail-closed).
                 raise EvidenceHold("COMPUTE_ROUTE_NOT_APPROVED")
             amount_allowlist = pinned
-        _check_context(
-            token,
-            jwks_bytes,
-            expected_jwks_sha256,
-            method=method,
-            resource=resource,
-            now_unix=now,
-            amount_allowlist=amount_allowlist,
-        )
-        check_origin_body_binding(
-            headers,
-            method=method,
-            path=path,
-            body=body,
-            now_unix=now,
-            origin_gate_secret=origin_gate_secret,
-        )
-        replay_cache.consume(token, now_unix=now)
+
+        def verify_at(at: int) -> None:
+            _check_context(
+                token,
+                jwks_bytes,
+                expected_jwks_sha256,
+                method=method,
+                resource=resource,
+                now_unix=at,
+                amount_allowlist=amount_allowlist,
+            )
+            check_origin_body_binding(
+                headers,
+                method=method,
+                path=path,
+                body=body,
+                now_unix=at,
+                origin_gate_secret=origin_gate_secret,
+            )
+
+        verify_at(now)
+        if isinstance(replay_cache, SQLiteReplayCache):
+            # Recheck both time windows if acquiring the lock crossed a second.
+            replay_cache.consume(token, now_unix=now, revalidate=verify_at)
+        else:
+            replay_cache.consume(token, now_unix=now)
     except Exception as exc:  # noqa: BLE001 - all gate failures deny
         reason = str(exc) if str(exc) in {
             "COMPUTE_ROUTE_NOT_APPROVED", "CLOCK_UNAVAILABLE",
