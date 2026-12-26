@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "recipe"))
 from szl_inference_gateway import ollama_catalog as catalog
 from szl_inference_gateway.origin_allowlist import OriginConfigError
 import origin_proxy
+from origin_binding_helper import sign_binding
 import jwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -393,7 +394,7 @@ class DeadlineProfileTests(unittest.TestCase):
             body = b'{"model":"llama3.1:8b"}'
             self.assertEqual(ask(origin, path, method="POST", body=body)[0], 403)
             self.assertFalse(local.seen)
-            headers = signed()
+            headers = sign_binding(signed(), path=path, body=body)
             self.assertEqual(ask(origin, path, method="POST", body=body, headers=headers),
                              (200, {"fixture": True}))
             self.assertEqual(ask(origin, path, method="POST", body=body, headers=headers)[0], 403)
@@ -406,7 +407,8 @@ class DeadlineProfileTests(unittest.TestCase):
                 "scheme": "exact", "amount": "20000",
             }, private, algorithm="EdDSA", headers={"kid": "fixture"})}
             self.assertEqual(ask(origin, path, method="POST",
-                                 body=b'{"model":"nemotron-3.5-super:cloud"}', headers=other)[0], 404)
+                                 body=b'{"model":"nemotron-3.5-super:cloud"}',
+                                 headers=sign_binding(other, path=path, body=b'{"model":"nemotron-3.5-super:cloud"}'))[0], 404)
             self.assertEqual(local.seen, [("GET", "/api/tags"), ("POST", path)])
             self.assertFalse(cloud.seen)
 

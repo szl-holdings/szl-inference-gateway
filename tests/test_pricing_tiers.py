@@ -18,6 +18,7 @@ import hashlib
 import json
 import unittest
 
+from origin_binding_helper import SECRET, sign_binding
 from szl_inference_gateway import pricing_tiers as pt
 from szl_inference_gateway.pricing_tiers import TierTableInvalid
 
@@ -25,6 +26,7 @@ CHAT = "https://inference.a-11-oy.com/v1/chat/completions"
 COMPLETIONS = "https://inference.a-11-oy.com/v1/completions"
 CHAT_PATH = "/v1/chat/completions"
 NOW = 1_800_000_000
+BODY = b'{"model":"x"}'
 
 try:
     import jwt
@@ -135,7 +137,7 @@ class TierGateBranchTests(unittest.TestCase):
 
         with patch.object(og, "_check_context", side_effect=fake_check):
             return og.authorize_payment_context(
-                {"PAYMENT-CONTEXT": "t" * 40},
+                sign_binding({"PAYMENT-CONTEXT": "t" * 40}, path=CHAT_PATH, body=BODY, timestamp=NOW),
                 method="POST",
                 path=CHAT_PATH,
                 now_unix=NOW,
@@ -143,6 +145,8 @@ class TierGateBranchTests(unittest.TestCase):
                 expected_jwks_sha256="0" * 64,
                 replay_cache=og.ReplayCache(),
                 tier_table=tier_table,
+                body=BODY,
+                origin_gate_secret=SECRET,
             ), captured
 
     def test_pinned_route_passes_the_frozen_allowlist(self):
@@ -218,7 +222,7 @@ class TierGateIntegrationTests(unittest.TestCase):
         )
 
         return authorize_payment_context(
-            {"PAYMENT-CONTEXT": token},
+            sign_binding({"PAYMENT-CONTEXT": token}, path=CHAT_PATH, body=BODY, timestamp=NOW),
             method="POST",
             path=CHAT_PATH,
             now_unix=NOW,
@@ -226,6 +230,8 @@ class TierGateIntegrationTests(unittest.TestCase):
             expected_jwks_sha256=pin,
             replay_cache=replay_cache or ReplayCache(),
             tier_table=tier_table,
+            body=BODY,
+            origin_gate_secret=SECRET,
         )
 
     def test_tier_table_admits_economy_and_advisory_exact_pins(self):
