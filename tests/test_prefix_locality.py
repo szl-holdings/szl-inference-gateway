@@ -215,14 +215,39 @@ def test_shadow_observe_never_raises():
 # --------------------------------------------------------------------------- #
 # Proxy hook: observer failures never change the response or the single forward #
 # --------------------------------------------------------------------------- #
+from origin_binding_helper import sign_binding  # noqa: E402
 from test_origin_proxy_ssrf import _ask, proxy_pair  # noqa: E402,F401
 
 
 def _paid(proxy_pair, headers_extra=None):
     proxy, backend, dials, token, client = proxy_pair
     headers = {"Connection": "close", "Content-Type": "application/json", "PAYMENT-CONTEXT": token}
+    path, body = "/v1/chat/completions", b'{"messages":[]}'
+    headers = sign_binding(headers, path=path, body=body)
     headers.update(headers_extra or {})
-    return _ask(client, proxy.server_address[1], "POST", "/v1/chat/completions", b'{"messages":[]}', headers)
+    return _ask(client, proxy.server_address[1], "POST", path, body, headers)
+
+
+def test_shadow_rejects_unbound_token_before_observing_or_forwarding(proxy_pair, monkeypatch, tmp_path):
+    proxy, backend, dials, token, client = proxy_pair
+    records = []
+    proxy.prefix_locality_sink = records.append
+    obs_file = tmp_path / "obs.json"
+    obs_file.write_text(json.dumps(observation()), encoding="utf-8")
+    monkeypatch.setenv("ORIGIN_PREFIX_LOCALITY_SHADOW_FILE", str(obs_file))
+    headers = {"Connection": "close", "Content-Type": "application/json", "PAYMENT-CONTEXT": token}
+    status, body = _ask(client, proxy.server_port, "POST", "/v1/chat/completions", b'{"messages":[]}', headers)
+    assert status == 403
+    assert json.loads(body)["admission"]["reason"] == "ORIGIN_BODY_SHA256_MISSING"
+    assert records == [] and backend.seen == [] and dials == []
+
+    # Rejection must leave the genuine fixture token available for one signed request.
+    status, _ = _paid(proxy_pair)
+    assert status == 200
+    assert len(records) == len(backend.seen) == len(dials) == 1
+    status, _ = _paid(proxy_pair)
+    assert status == 403
+    assert len(records) == len(backend.seen) == len(dials) == 1
 
 
 def test_shadow_hook_disabled_by_default_and_failures_do_not_change_forward(proxy_pair, monkeypatch, tmp_path):
