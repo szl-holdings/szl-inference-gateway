@@ -107,8 +107,13 @@ class _ResponseSocket:
         return io.BufferedReader(_DeadlineReader(self.sock, self.deadline))
 
 
-def _tags(pin: PinnedOrigin, deadline: float) -> list:
-    if pin not in (LOCAL, CLOUD):
+def _probe(pin: PinnedOrigin, deadline: float, *, health: bool) -> dict:
+    if pin not in (LOCAL, CLOUD) or (health and pin != LOCAL):
+        raise CatalogError("OLLAMA_CATALOG_UNAVAILABLE")
+    target = "/health" if health else "/api/tags"
+    limit = 64 * 1024 if health else TAGS_LIMIT
+    invalid = "BACKEND_NOT_READY" if health else "OLLAMA_CATALOG_UNAVAILABLE"
+    if type(pin.port) is not int:
         raise CatalogError("OLLAMA_CATALOG_UNAVAILABLE")
     # Literal loopback only: no resolver, redirects, or proxy environment.
     try:
@@ -117,28 +122,49 @@ def _tags(pin: PinnedOrigin, deadline: float) -> list:
             sock.connect(("127.0.0.1", pin.port))
             sock.settimeout(_remaining(deadline))
             sock.sendall(
-                f"GET /api/tags HTTP/1.1\r\nHost: 127.0.0.1:{pin.port}\r\n"
+                f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{pin.port}\r\n"
                 "Accept: application/json\r\nConnection: close\r\n\r\n".encode("ascii")
             )
             with http.client.HTTPResponse(_ResponseSocket(sock, deadline), method="GET") as response:
                 response.begin()
-                if response.status != 200 or response.headers.get_content_type() != "application/json":
-                    raise CatalogError("OLLAMA_CATALOG_UNAVAILABLE")
-                if response.length is not None and response.length > TAGS_LIMIT:
-                    raise CatalogError("OLLAMA_CATALOG_UNAVAILABLE")
-                raw = response.read(TAGS_LIMIT + 1)
-                if len(raw) > TAGS_LIMIT or response.length not in (None, 0):
-                    raise CatalogError("OLLAMA_CATALOG_UNAVAILABLE")
+                media = response.headers.get_all("Content-Type", [])
+                lengths = response.headers.get_all("Content-Length", [])
+                encodings = response.headers.get_all("Transfer-Encoding", [])
+                if (response.status != 200 or len(media) != 1
+                        or response.headers.get_content_type() != "application/json"
+                        or len(lengths) > 1 or (lengths and not re.fullmatch(r"[0-9]+", lengths[0]))
+                        or (encodings and (lengths or len(encodings) != 1 or not response.chunked))
+                        or (response.length is not None and response.length > limit)):
+                    raise CatalogError(invalid)
+                raw = response.read(limit + 1)
+                if len(raw) > limit or response.length not in (None, 0):
+                    raise CatalogError(invalid)
             _remaining(deadline)
-            rows = _object(raw).get("models")
-            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-                raise CatalogError("OLLAMA_CATALOG_UNAVAILABLE")
+            body = _object(raw)
             _remaining(deadline)
-            return rows
+            return body
     except TimeoutError as exc:
         raise CatalogError("OLLAMA_CATALOG_DEADLINE") from exc
-    except (OSError, http.client.HTTPException, ValueError, RecursionError) as exc:
+    except (OSError, http.client.HTTPException) as exc:
         raise CatalogError("OLLAMA_CATALOG_UNAVAILABLE") from exc
+    except (ValueError, RecursionError) as exc:
+        raise CatalogError(invalid) from exc
+
+
+def _tags(pin: PinnedOrigin, deadline: float) -> list:
+    rows = _probe(pin, deadline, health=False).get("models")
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise CatalogError("OLLAMA_CATALOG_UNAVAILABLE")
+    _remaining(deadline)
+    return rows
+
+
+def check_backend_health(pin: PinnedOrigin) -> None:
+    """Require one complete response from the approved single-backend health route."""
+    deadline = time.monotonic() + CATALOG_BUDGET_SECONDS
+    if _probe(pin, deadline, health=True).get("status") != "ok":
+        raise CatalogError("BACKEND_NOT_READY")
+    _remaining(deadline)
 
 
 class OllamaCatalog:
