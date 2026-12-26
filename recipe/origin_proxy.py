@@ -22,7 +22,7 @@ from szl_inference_gateway.origin_allowlist import (  # noqa: E402
     assess_redirect,
     load_pinned_origin,
 )
-from szl_inference_gateway.ollama_catalog import CLOUD, LOCAL, CatalogError, OllamaCatalog  # noqa: E402
+from szl_inference_gateway.ollama_catalog import CLOUD, LOCAL, MIXED, PROFILES, CatalogError, OllamaCatalog  # noqa: E402
 from szl_inference_gateway.origin_gate import ReplayCache, authorize_payment_context  # noqa: E402
 
 MESSAGE_LIMIT = 1_048_576
@@ -106,13 +106,34 @@ class OriginHandler(BaseHTTPRequestHandler):
             conn.close()
 
     def do_GET(self) -> None:
-        if self.server.ollama_catalog is not None and self.path in ("/health", "/v1/models"):
+        if self.server.ollama_catalog is not None and self.path == "/livez":
+            self._send(*_json(200, {"status": "ok", "scope": "process_only"}))
+            return
+        if self.server.ollama_catalog is not None and self.path in ("/health", "/v1/models", "/readyz"):
             try:
                 models = self.server.ollama_catalog.models()
             except CatalogError as exc:
-                self._deny(exc.reason, exc.status)
+                if self.path == "/readyz":
+                    self._send(*_json(exc.status, {
+                        "status": "not_ready", "scope": "catalog_metadata_only",
+                        "profile": self.server.ollama_catalog.profile,
+                        "catalog_ready": False,
+                        "execution_qualified": False,
+                        "admission": {"state": "HOLD", "reason": exc.reason},
+                    }))
+                else:
+                    self._deny(exc.reason, exc.status)
                 return
-            self._send(*_json(200, models if self.path == "/v1/models" else {"status": "ok"}))
+            if self.path == "/readyz":
+                self._send(*_json(200, {
+                    "status": "ok", "scope": "catalog_metadata_only",
+                    "profile": self.server.ollama_catalog.profile,
+                    "catalog_ready": True,
+                    "execution_qualified": False,
+                    "model_count": len(models["data"]),
+                }))
+            else:
+                self._send(*_json(200, models if self.path == "/v1/models" else {"status": "ok"}))
             return
         if self.path == "/health":
             self._backend("GET", "/health")
@@ -198,9 +219,20 @@ def main() -> None:
         default=int(os.environ["COSMOS_BACKEND_PORT"]) if os.environ.get("COSMOS_BACKEND_PORT") else None,
     )
     parser.add_argument("--ollama-catalog", default=os.environ.get("ORIGIN_OLLAMA_CATALOG_FILE"))
+    parser.add_argument(
+        "--ollama-profile", choices=PROFILES, default=os.environ.get("ORIGIN_OLLAMA_PROFILE"),
+        help="Explicit catalog policy; omitted selects the existing mixed profile with a catalog file.",
+    )
     args = parser.parse_args()
     try:
-        catalog = OllamaCatalog.load(args.ollama_catalog) if args.ollama_catalog is not None else None
+        if args.ollama_profile is not None and args.ollama_catalog is None:
+            raise OriginConfigError("OLLAMA_CATALOG_PROFILE_REQUIRES_PINS")
+        catalog = (
+            OllamaCatalog.load(
+                args.ollama_catalog, profile=MIXED if args.ollama_profile is None else args.ollama_profile
+            )
+            if args.ollama_catalog is not None else None
+        )
         pin = load_pinned_origin(
             args.backend_port,
             env_port=os.environ.get("ORIGIN_BACKEND_PORT"),

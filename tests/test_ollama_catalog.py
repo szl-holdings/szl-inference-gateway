@@ -52,7 +52,7 @@ def test_nemotron_cutover_requires_new_cloud_tag_and_pin(monkeypatch):
     request = json.dumps({"model": current}).encode()
     rows = tags(catalog.CLOUD)
     target = next(row for row in rows if row["name"] == current)
-    monkeypatch.setattr(catalog, "_tags", lambda pin: rows if pin == catalog.CLOUD else tags(pin))
+    monkeypatch.setattr(catalog, "_tags", lambda pin, _deadline: rows if pin == catalog.CLOUD else tags(pin))
     assert profile.chat_origin(request) == catalog.CLOUD
 
     target["remote_model"] = "nemotron-3-ultra"
@@ -71,7 +71,7 @@ def test_nemotron_cutover_requires_new_cloud_tag_and_pin(monkeypatch):
 
 def test_advertised_catalog_must_be_complete_and_exact(monkeypatch):
     profile = catalog.OllamaCatalog(pins())
-    monkeypatch.setattr(catalog, "_tags", tags)
+    monkeypatch.setattr(catalog, "_tags", lambda pin, _deadline: tags(pin))
     rows = profile.models()["data"]
     assert [r["id"] for r in rows] == list(catalog.PLACEMENT)
     assert all(isinstance(r["created"], int) and r["owned_by"] for r in rows)
@@ -80,7 +80,7 @@ def test_advertised_catalog_must_be_complete_and_exact(monkeypatch):
            [dict(expected[0], digest="0" * 64), expected[1]],
            [dict(expected[0], name=expected[0]["name"].upper()), expected[1]]]
     for wrong in bad:
-        monkeypatch.setattr(catalog, "_tags", lambda pin: tags(pin) if pin == catalog.LOCAL else wrong)
+        monkeypatch.setattr(catalog, "_tags", lambda pin, _deadline: tags(pin) if pin == catalog.LOCAL else wrong)
         with pytest.raises(catalog.CatalogError, match="OLLAMA_MODEL_PIN_UNAVAILABLE"):
             profile.models()
 
@@ -94,7 +94,7 @@ def test_advertised_catalog_must_be_complete_and_exact(monkeypatch):
 def test_source_and_creation_metadata(monkeypatch, pin, fields, reason):
     wrong = tags(pin)
     wrong[0].update(fields)
-    monkeypatch.setattr(catalog, "_tags", lambda backend: wrong if backend == pin else tags(backend))
+    monkeypatch.setattr(catalog, "_tags", lambda backend, _deadline: wrong if backend == pin else tags(backend))
     with pytest.raises(catalog.CatalogError, match=reason):
         catalog.OllamaCatalog(pins()).models()
 
@@ -107,7 +107,7 @@ def test_source_and_creation_metadata(monkeypatch, pin, fields, reason):
     (b'{"model":"llama3.1:8b","model":"other"}', 400),
 ])
 def test_request_target_rejected_without_backend_calls(monkeypatch, body, status):
-    monkeypatch.setattr(catalog, "_tags", lambda _pin: pytest.fail("unexpected request"))
+    monkeypatch.setattr(catalog, "_tags", lambda _pin, _deadline: pytest.fail("unexpected request"))
     with pytest.raises(catalog.CatalogError) as info:
         catalog.OllamaCatalog(pins()).chat_origin(body)
     assert info.value.status == status
