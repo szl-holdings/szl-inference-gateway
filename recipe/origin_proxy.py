@@ -25,6 +25,8 @@ from szl_inference_gateway.origin_allowlist import (  # noqa: E402
 from szl_inference_gateway.ollama_catalog import CLOUD, LOCAL, MIXED, PROFILES, CatalogError, OllamaCatalog  # noqa: E402
 from szl_inference_gateway.origin_gate import ReplayCache, authorize_payment_context  # noqa: E402
 
+from szl_inference_gateway.cosmos_wire import checked_response, parse_request  # noqa: E402
+
 MESSAGE_LIMIT = 1_048_576
 
 
@@ -100,7 +102,21 @@ class OriginHandler(BaseHTTPRequestHandler):
             if len(payload) > MESSAGE_LIMIT:
                 self._deny("BACKEND_RESPONSE_TOO_LARGE", 502)
                 return
-            content_type = response.getheader("Content-Type", "application/json")
+            if safe_path == "/generate":
+                if response.status != 200:
+                    self._deny("COSMOS_BACKEND_UNAVAILABLE", 503)
+                    return
+                try:
+                    media = response.headers.get_all("Content-Type", [])
+                    if len(media) != 1 or media[0].split(";", 1)[0].strip().lower() != "application/json":
+                        raise ValueError("invalid media")
+                    payload = checked_response(payload)
+                except ValueError:
+                    self._deny("COSMOS_RESPONSE_UNVERIFIED", 502)
+                    return
+                content_type = "application/json"
+            else:
+                content_type = response.getheader("Content-Type", "application/json")
             self._send(response.status, payload, content_type)
         except (OSError, http.client.HTTPException):
             self._deny("BACKEND_UNAVAILABLE", 503)
@@ -177,6 +193,18 @@ class OriginHandler(BaseHTTPRequestHandler):
         if gate["inference_forward_authorized"] is not True:
             self._deny(gate["reason"] or "PAYMENT_CONTEXT_DENIED")
             return
+        if safe_path == "/v1/cosmos/generate":
+            if self.server.cosmos_pin is None:
+                self._deny("COSMOS_BACKEND_UNCONFIGURED", 503)
+                return
+            if self.headers.get_content_type() != "application/json":
+                self._deny("COSMOS_JSON_REQUIRED", 415)
+                return
+            try:
+                parse_request(body)
+            except ValueError:
+                self._deny("COSMOS_INPUT_INVALID", 400)
+                return
         self._backend("POST", safe_path, body)
 
     def log_message(self, *_args) -> None:
@@ -184,12 +212,22 @@ class OriginHandler(BaseHTTPRequestHandler):
             super().log_message(*_args)
 
 
+def _checked_text_port(backend_port: int, cosmos_port: int | None, listen_port: int) -> int:
+    """Reject collisions before validating the text port against the deployment recipe."""
+    if cosmos_port is not None and (
+        type(cosmos_port) is not int or not 1024 <= cosmos_port <= 65535
+        or cosmos_port in (listen_port, backend_port)
+    ):
+        raise OriginConfigError("COSMOS_BACKEND_PORT_INVALID")
+    return backend_port
+
+
 class OriginServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address, handler, *, backend_port: int, jwks_bytes: bytes, jwks_sha256: str, cosmos_backend_port: int | None = None, ollama_catalog: OllamaCatalog | None = None):
         pin = load_pinned_origin(
-            backend_port,
+            _checked_text_port(backend_port, cosmos_backend_port, address[1]),
             env_port=None,
             entrypoint=Path(__file__).resolve().parent / "entrypoint.sh",
         )

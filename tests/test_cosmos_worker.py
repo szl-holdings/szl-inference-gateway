@@ -1,0 +1,61 @@
+"""Offline checks for the private receiver. No runtime imports or GPU job."""
+import json
+from unittest.mock import patch
+
+import pytest
+
+from szl_inference_gateway import cosmos_worker as receiver
+from szl_inference_gateway.cosmos_profile import COSMOS_MODEL_ID, COSMOS_MODEL_SHA
+
+LEASE = dict(owner="cosmos", state="LEASED", dedicated=True, busy=False,
+             lease_id="fixture", gpu_uuid="GPU-unit", issued_at=100, expires_at=250)
+
+
+@pytest.mark.parametrize("change", [
+    {"issued_at": 201}, {"expires_at": 200}, {"expires_at": 401},
+    {"issued_at": False}, {"lease_id": ""}, {"gpu_uuid": "GPU-other"},
+    {"owner": "other"}, {"dedicated": 1}, {"busy": True}, {"state": "RELEASED"},
+])
+def test_refuse_bad_lease(change):
+    with pytest.raises(ValueError):
+        receiver.admit(LEASE | change, "GPU-unit", 200)
+
+
+def test_private_mount_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(receiver, "LEASE", tmp_path / "missing")
+    with pytest.raises(OSError):
+        receiver.read_lease()
+
+
+def test_recheck_lease_and_runtime_revision():
+    from types import SimpleNamespace
+
+    worker = object.__new__(receiver.CosmosWorker)
+    worker.uuid = "GPU-unit"
+    worker.lease_id = "fixture"
+    worker.model = SimpleNamespace(device=SimpleNamespace(type="cuda"), training=False,
+                                   config=SimpleNamespace(_commit_hash=COSMOS_MODEL_SHA))
+    with patch.object(receiver.time, "time", return_value=200), \
+            patch.object(receiver, "read_lease", return_value=LEASE) as read:
+        worker._check()
+        worker.model.config._commit_hash = "main"
+        with pytest.raises(RuntimeError):
+            worker._check()
+        worker.model.config._commit_hash = COSMOS_MODEL_SHA
+        read.return_value = LEASE | {"lease_id": "new"}
+        with pytest.raises(RuntimeError):
+            worker._check()
+
+
+def test_handler_checks_lease_after_generation():
+    worker = object.__new__(receiver.CosmosWorker)
+    body = json.dumps(dict(image_b64="iVBORw0KGgo=", prompt="Describe", max_new_tokens=12)).encode()
+    with patch.object(receiver, "decode_image", return_value="fixture"), \
+            patch.object(worker, "_check") as check, \
+            patch.object(worker, "generate", return_value="blue") as generate:
+        result = json.loads(worker.handle(body))
+        assert result == dict(answer="blue", fallback=False, model=COSMOS_MODEL_ID, revision=COSMOS_MODEL_SHA)
+        generate.assert_called_once_with("fixture", "Describe", 12)
+        check.side_effect = [None, RuntimeError("lost lease")]
+        with pytest.raises(RuntimeError):
+            worker.handle(body)
