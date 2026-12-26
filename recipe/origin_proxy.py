@@ -123,9 +123,47 @@ class OriginHandler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    def _default_readyz(self) -> None:
+        """Default single-backend readiness: probe only the pinned loopback /health.
+
+        Reports backend reachability and never claims execution qualification.
+        """
+        pin = self.server.pin
+        ready = False
+        reason = "BACKEND_UNAVAILABLE"
+        if pin.scheme == "http" and pin.host == "127.0.0.1" and type(pin.port) is int:
+            conn = http.client.HTTPConnection("127.0.0.1", pin.port, timeout=5)
+            try:
+                conn.request("GET", "/health", headers={"Connection": "close"})
+                response = conn.getresponse()
+                payload = response.read(MESSAGE_LIMIT + 1)
+                if response.status == 200 and len(payload) <= MESSAGE_LIMIT:
+                    ready = True
+                else:
+                    reason = "BACKEND_NOT_READY"
+            except (OSError, http.client.HTTPException):
+                ready = False
+            finally:
+                conn.close()
+        else:
+            reason = "ORIGIN_NOT_ALLOWLISTED"
+        body = {
+            "status": "ok" if ready else "not_ready",
+            "scope": "backend_health_only",
+            "backend_ready": ready,
+            "execution_qualified": False,
+        }
+        if not ready:
+            body["admission"] = {"state": "HOLD", "reason": reason}
+        self._send(*_json(200 if ready else 503, body))
+
     def do_GET(self) -> None:
-        if self.server.ollama_catalog is not None and self.path == "/livez":
+        if self.path == "/livez":
+            # Process-only in every mode; performs no backend or daemon lookup.
             self._send(*_json(200, {"status": "ok", "scope": "process_only"}))
+            return
+        if self.server.ollama_catalog is None and self.path == "/readyz":
+            self._default_readyz()
             return
         if self.server.ollama_catalog is not None and self.path in ("/health", "/v1/models", "/readyz"):
             try:
