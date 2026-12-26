@@ -138,3 +138,35 @@ def test_pin_mismatch_is_held() -> None:
     )
     assert result["reason"] == "JWKS_PIN_MISMATCH"
     assert result["inference_forward_authorized"] is False
+
+
+def test_durable_gate_denies_replay_and_unavailable_storage(tmp_path):
+    import os
+    import pytest
+    from szl_inference_gateway.replay_store import SQLiteReplayCache, initialize
+
+    if not hasattr(os, "getuid"):
+        pytest.skip("POSIX file permissions")
+    tmp_path.chmod(0o700)
+    path = tmp_path / "payments.sqlite"
+    initialize(path)
+    token, jwks, pin = _evidence()
+
+    def authorize(store, header):
+        return authorize_payment_context(
+            sign_binding({"payment-context": header}, path=PATH, body=BODY, timestamp=NOW),
+            method="POST", path=PATH, body=BODY, origin_gate_secret=SECRET,
+            now_unix=NOW, jwks_bytes=jwks, expected_jwks_sha256=pin,
+            replay_cache=store,
+        )
+
+    first = SQLiteReplayCache(str(path))
+    assert not authorize(first, "invalid")["inference_forward_authorized"]
+    assert authorize(first, token)["inference_forward_authorized"]
+    second = SQLiteReplayCache(str(path))
+    assert authorize(second, token)["reason"] == "PAYMENT_CONTEXT_REPLAY"
+    path.rename(tmp_path / "offline")
+    denied = authorize(second, token)
+    assert denied["state"] == "HOLD"
+    assert not denied["inference_forward_authorized"]
+    assert denied["reason"] == "PAYMENT_CONTEXT_DENIED"

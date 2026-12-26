@@ -31,6 +31,7 @@ from szl_inference_gateway.origin_gate import (  # noqa: E402
     load_origin_gate_secret,
 )
 
+from szl_inference_gateway.replay_store import SQLiteReplayCache  # noqa: E402
 from szl_inference_gateway.cosmos_wire import checked_response, parse_request  # noqa: E402
 
 MESSAGE_LIMIT = 1_048_576
@@ -306,7 +307,7 @@ def _checked_text_port(backend_port: int, cosmos_port: int | None, listen_port: 
 class OriginServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, handler, *, backend_port: int, jwks_bytes: bytes, jwks_sha256: str, cosmos_backend_port: int | None = None, ollama_catalog: OllamaCatalog | None = None):
+    def __init__(self, address, handler, *, backend_port: int, jwks_bytes: bytes, jwks_sha256: str, cosmos_backend_port: int | None = None, ollama_catalog: OllamaCatalog | None = None, replay_db: str | None = None):
         pin = load_pinned_origin(
             _checked_text_port(backend_port, cosmos_backend_port, address[1]),
             env_port=None,
@@ -327,7 +328,7 @@ class OriginServer(ThreadingHTTPServer):
         )
         self.jwks_bytes = jwks_bytes
         self.jwks_sha256 = jwks_sha256
-        self.replay_cache = ReplayCache()
+        self.replay_cache = ReplayCache() if replay_db is None else SQLiteReplayCache(replay_db)
 
 
 def main() -> None:
@@ -345,6 +346,8 @@ def main() -> None:
         "--ollama-profile", choices=PROFILES, default=os.environ.get("ORIGIN_OLLAMA_PROFILE"),
         help="Explicit catalog policy; omitted selects the existing mixed profile with a catalog file.",
     )
+    parser.add_argument("--replay-db", default=os.environ.get("ORIGIN_REPLAY_DB"),
+                        help="Absolute path to a provisioned single-host payment replay ledger.")
     args = parser.parse_args()
     try:
         if args.ollama_profile is not None and args.ollama_catalog is None:
@@ -375,6 +378,7 @@ def main() -> None:
         OriginHandler,
         backend_port=pin.port,
         cosmos_backend_port=args.cosmos_backend_port,
+        replay_db=args.replay_db,
         ollama_catalog=catalog,
         jwks_bytes=jwks,
         jwks_sha256=jwks_sha256,

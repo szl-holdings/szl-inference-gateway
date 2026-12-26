@@ -23,7 +23,7 @@ import re
 import threading
 import time
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Protocol
 
 from .payment_context_shadow import (
     MAX_LIFETIME_SECONDS,
@@ -48,6 +48,10 @@ _RESOURCE_BY_PATH = {
     "/v1/chat/completions": "https://inference.a-11-oy.com/v1/chat/completions",
     "/v1/cosmos/generate": "https://inference.a-11-oy.com/v1/cosmos/generate",
 }
+
+
+class ReplayStore(Protocol):
+    def consume(self, token: str, *, now_unix: int) -> None: ...
 
 
 class ReplayCache:
@@ -208,7 +212,7 @@ def authorize_payment_context(
     now_unix: int | None = None,
     jwks_bytes: bytes | None,
     expected_jwks_sha256: str | None,
-    replay_cache: ReplayCache,
+    replay_cache: ReplayStore,
     tier_table: Mapping[str, frozenset[str]] | None = None,
     body: bytes | None = None,
     origin_gate_secret: bytes | None = None,
