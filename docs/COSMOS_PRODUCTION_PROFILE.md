@@ -1,7 +1,10 @@
 # Cosmos3 Nano production profile
 
-This profile pins the public Cosmos3 Nano model revision
+This profile pins the Cosmos3 Nano model revision
 `SZLHOLDINGS/cosmos3-nano-vlm-forge-run2@63ca28e1c5a82a14a0213d650ae723039e435eab`.
+
+Verify access to the pinned weights before staging the worker. The worker loads
+local files only. A Hub metadata lookup cannot establish weight availability.
 
 The authenticated backend route is `POST /v1/cosmos/generate`. It must use
 the existing signed PAYMENT-CONTEXT and replay protections. A model alias,
