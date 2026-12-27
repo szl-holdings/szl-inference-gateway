@@ -45,9 +45,12 @@ def decode_image(raw):
     from PIL import Image
 
     with Image.open(io.BytesIO(raw), formats=("PNG", "JPEG")) as image:
-        if (max(image.size) > 4096 or image.width * image.height > 4_194_304
-                or getattr(image, "n_frames", 1) != 1):
+        if max(image.size) > 4096 or image.width * image.height > 4_194_304:
             raise ValueError("image dimensions")
+        # A one-frame APNG reports n_frames == 1 and is_animated == False.
+        if (getattr(image, "is_animated", False) or getattr(image, "n_frames", 1) != 1
+                or image.get_format_mimetype() == "image/apng"):
+            raise ValueError("expected a still image")
         image.verify()
     with Image.open(io.BytesIO(raw), formats=("PNG", "JPEG")) as image:
         return image.convert("RGB")
