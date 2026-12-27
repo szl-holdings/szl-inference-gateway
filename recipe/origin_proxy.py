@@ -35,6 +35,8 @@ from szl_inference_gateway.replay_store import SQLiteReplayCache  # noqa: E402
 from szl_inference_gateway.cosmos_wire import checked_response, parse_request  # noqa: E402
 
 MESSAGE_LIMIT = 1_048_576
+BODY_READ_BUDGET_SECONDS = 5.0
+BODY_READ_CHUNK = 65_536
 
 
 def _json(status: int, body: dict) -> tuple[int, bytes, str]:
@@ -51,6 +53,8 @@ class OriginHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         if status == 503:
             self.send_header("Retry-After", "1")
         self.end_headers()
@@ -205,34 +209,76 @@ class OriginHandler(BaseHTTPRequestHandler):
             return
         self._deny("ROUTE_NOT_EXPOSED", 404)
 
+    def _reject_unread_body(self, reason: str, status: int) -> None:
+        # A rejected or partly consumed request must never be followed by
+        # another request on the same HTTP/1.1 stream.
+        self.close_connection = True
+        self._deny(reason, status)
+
+    def _read_post_body(self) -> bytes | None:
+        if self.headers.get_all("Transfer-Encoding"):
+            self._reject_unread_body("REQUEST_BODY_AMBIGUOUS", 400)
+            return None
+        lengths = self.headers.get_all("Content-Length") or []
+        if len(lengths) != 1:
+            self._reject_unread_body("REQUEST_LENGTH_INVALID", 400)
+            return None
+        literal = lengths[0].strip(" \t")
+        if not literal or len(literal) > 16 or not literal.isascii() or not literal.isdigit():
+            self._reject_unread_body("REQUEST_LENGTH_INVALID", 400)
+            return None
+        length = int(literal)
+        if length > MESSAGE_LIMIT:
+            self._reject_unread_body("REQUEST_BODY_TOO_LARGE", 413)
+            return None
+        if length == 0:
+            return b""
+
+        # read1 consumes buffered bytes or performs at most one underlying
+        # read; a per-call socket timeout alone is not a total-body deadline.
+        deadline = time.monotonic() + BODY_READ_BUDGET_SECONDS
+        chunks = bytearray()
+        prior_timeout = self.connection.gettimeout()
+        reason = None
+        try:
+            while len(chunks) < length:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    reason = ("REQUEST_BODY_DEADLINE", 408)
+                    break
+                self.connection.settimeout(remaining)
+                part = self.rfile.read1(min(BODY_READ_CHUNK, length - len(chunks)))
+                if not part:
+                    reason = ("REQUEST_BODY_TRUNCATED", 400)
+                    break
+                chunks.extend(part)
+                if time.monotonic() >= deadline:
+                    reason = ("REQUEST_BODY_DEADLINE", 408)
+                    break
+        except TimeoutError:
+            reason = ("REQUEST_BODY_DEADLINE", 408)
+        except OSError:
+            reason = ("REQUEST_BODY_TRUNCATED", 400)
+        finally:
+            try:
+                self.connection.settimeout(prior_timeout)
+            except OSError:
+                reason = ("REQUEST_BODY_TRUNCATED", 400)
+        if reason is not None:
+            self._reject_unread_body(*reason)
+            return None
+        return bytes(chunks)
+
     def do_POST(self) -> None:
         if self.path == "/v1/chat/completions":
             safe_path = "/v1/chat/completions"
         elif self.path == "/v1/cosmos/generate":
             safe_path = "/v1/cosmos/generate"
         else:
-            self._deny("ROUTE_NOT_EXPOSED", 404)
+            self._reject_unread_body("ROUTE_NOT_EXPOSED", 404)
             return
-        # Ambiguous framing is rejected before any body byte is hashed: a
-        # chunked or transfer-encoded body is never reconstructed here.
-        if self.headers.get_all("Transfer-Encoding"):
-            self._deny("REQUEST_BODY_AMBIGUOUS", 400)
-            return
-        lengths = self.headers.get_all("Content-Length") or []
-        if len(lengths) > 1 or (lengths and "," in lengths[0]):
-            self._deny("REQUEST_LENGTH_INVALID", 400)
-            return
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            self._deny("REQUEST_LENGTH_INVALID", 400)
-            return
-        if length < 0 or length > MESSAGE_LIMIT:
-            self._deny("REQUEST_BODY_TOO_LARGE", 413)
-            return
-        body = self.rfile.read(length)
-        if len(body) != length:
-            self._deny("REQUEST_BODY_TRUNCATED", 400)
+        body = self._read_post_body()
+        if body is None:
             return
         gate = authorize_payment_context(
             self.headers,
