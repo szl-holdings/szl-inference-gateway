@@ -93,7 +93,12 @@ def load_origin_gate_secret(environ: Mapping[str, str] | None = None) -> bytes |
     value = source.get(ORIGIN_GATE_SECRET_ENV)
     if type(value) is not str:
         return None
-    raw = value.encode("utf-8")
+    if not value.strip():
+        return None
+    try:
+        raw = value.encode("utf-8")
+    except UnicodeError:
+        return None
     if len(raw) < ORIGIN_GATE_MIN_SECRET_BYTES:
         return None
     return raw
