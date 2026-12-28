@@ -88,6 +88,22 @@ jobs:
             gh release download "$tag" \
               --pattern release-manifest.json \
               --dir "$download_dir"
+            python3 - "$download_dir/release-manifest.json" <<'PY'
+          import json, os, sys
+          with open(sys.argv[1], encoding='utf-8') as fh:
+              manifest = json.load(fh)
+          expected = {
+              'repo': os.environ['GITHUB_REPOSITORY'],
+              'tag': os.environ['GITHUB_REF_NAME'],
+              'head_sha': os.environ['GITHUB_SHA'],
+          }
+          mismatched = [key for key, value in expected.items() if manifest.get(key) != value]
+          if mismatched:
+              for key in mismatched:
+                  print('release-manifest.json %s does not match this run (expected %r, found %r)' % (key, expected[key], manifest.get(key)), file=sys.stderr)
+              print('Refusing to sign a stale or mismatched release manifest; delete the stale asset and rerun.', file=sys.stderr)
+              sys.exit(1)
+          PY
             mv "$download_dir/release-manifest.json" release-manifest.json
             rm -rf "$download_dir"
           }
@@ -96,7 +112,7 @@ jobs:
             gh release create "$tag" release-manifest.json \
               --target "$head_sha" \
               --title "Release ${tag} at ${head_sha}" \
-              --notes "Release ${tag} at commit ${head_sha}."
+              --notes "Release ${tag} at commit ${head_sha}." --draft
             printf '%s\n' 'SIGN_UPLOAD_MODE=append' >> "$GITHUB_ENV"
             exit 0
           fi
@@ -123,16 +139,31 @@ jobs:
               ;;
             true:true:true)
               download_dir="$(mktemp -d)"
-              gh release download "$tag" \
-                --pattern release-manifest.json \
-                --dir "$download_dir"
-              existing_head_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["head_sha"])' "$download_dir/release-manifest.json")"
-              if [ "$existing_head_sha" = "$head_sha" ]; then
-                mv "$download_dir/release-manifest.json" release-manifest.json
-                printf '%s\n' 'SIGN_UPLOAD_MODE=complete' >> "$GITHUB_ENV"
+              gh release download "$tag" --pattern release-manifest.json --pattern release-manifest.json.sig --pattern release-manifest.json.crt --dir "$download_dir"
+              if python3 - "$download_dir/release-manifest.json" <<'PY'
+          import json, os, sys
+          with open(sys.argv[1], encoding='utf-8') as fh:
+              manifest = json.load(fh)
+          expected = {
+              'repo': os.environ['GITHUB_REPOSITORY'],
+              'tag': os.environ['GITHUB_REF_NAME'],
+              'head_sha': os.environ['GITHUB_SHA'],
+          }
+          ok = all(manifest.get(key) == value for key, value in expected.items())
+          sys.exit(0 if ok else 1)
+          PY
+              then
+                identity_regexp="$(python3 -c 'import os, re; print("^https://github[.]com/%s/[.]github/workflows/release-sign[.]yml@refs/tags/%s$" % (os.environ["GITHUB_REPOSITORY"], re.escape(os.environ["GITHUB_REF_NAME"])))')"
+                if cosign verify-blob --certificate "$download_dir/release-manifest.json.crt" --certificate-identity-regexp "$identity_regexp" --certificate-oidc-issuer https://token.actions.githubusercontent.com --signature "$download_dir/release-manifest.json.sig" "$download_dir/release-manifest.json"; then
+                  mv "$download_dir/release-manifest.json" release-manifest.json
+                  echo 'SIGN_UPLOAD_MODE=complete' >> "$GITHUB_ENV"
+                else
+                  echo 'Existing signature failed verification; replacing the signing set.'
+                  echo 'SIGN_UPLOAD_MODE=replace' >> "$GITHUB_ENV"
+                fi
               else
-                printf '%s\n' 'Existing signing assets are stale; replacing them using the freshly generated manifest.'
-                printf '%s\n' 'SIGN_UPLOAD_MODE=replace' >> "$GITHUB_ENV"
+                echo 'Existing signing assets are stale; replacing them using the freshly generated manifest.'
+                echo 'SIGN_UPLOAD_MODE=replace' >> "$GITHUB_ENV"
               fi
               rm -rf "$download_dir"
               ;;
@@ -188,3 +219,18 @@ jobs:
               exit 1
               ;;
           esac
+
+
+      - name: Publish release after signing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          is_draft="$(gh release view "$tag" --json isDraft --jq '.isDraft')"
+          if [ "$is_draft" = "true" ]; then
+            gh release edit "$tag" --draft=false
+            echo "Release ${tag} published after signature upload."
+          else
+            echo 'Release already published; no draft to publish.'
+          fi
