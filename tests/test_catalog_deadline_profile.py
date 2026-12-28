@@ -373,13 +373,14 @@ class DeadlineProfileTests(unittest.TestCase):
             "kty": "OKP", "crv": "Ed25519", "use": "sig", "alg": "EdDSA",
             "kid": "fixture", "x": base64.urlsafe_b64encode(pub).rstrip(b"=").decode(),
         }]}).encode()
-        def signed(amount="20000"):
-            now = int(time.time())
+
+        def signed(issued_at):
             return {"Payment-Context": jwt.encode({
-                "iat": now - 10, "nbf": now - 10, "exp": now + 100,
+                "iat": issued_at, "nbf": issued_at, "exp": issued_at + 110,
                 "aud": "https://inference.a-11-oy.com/v1/chat/completions",
-                "scheme": "exact", "amount": amount,
+                "scheme": "exact", "amount": "20000",
             }, private, algorithm="EdDSA", headers={"kid": "fixture"})}
+
         profile = catalog.OllamaCatalog(pins(catalog.BLACKWELL_LOCAL_ONLY),
                                          profile=catalog.BLACKWELL_LOCAL_ONLY)
         with ExitStack() as stack:
@@ -394,18 +395,18 @@ class DeadlineProfileTests(unittest.TestCase):
             body = b'{"model":"llama3.1:8b"}'
             self.assertEqual(ask(origin, path, method="POST", body=body)[0], 403)
             self.assertFalse(local.seen)
-            headers = sign_binding(signed(), path=path, body=body)
+            # Anchor both fixtures to one clock read so crossing a second cannot
+            # turn the cloud-scope check into another replay check.
+            issued_at = int(time.time()) - 10
+            first = signed(issued_at)
+            other = signed(issued_at - 1)
+            self.assertTrue(first["Payment-Context"] != other["Payment-Context"],
+                            "local and cloud fixtures must be distinct")
+            headers = sign_binding(first, path=path, body=body)
             self.assertEqual(ask(origin, path, method="POST", body=body, headers=headers),
                              (200, {"fixture": True}))
             self.assertEqual(ask(origin, path, method="POST", body=body, headers=headers)[0], 403)
             self.assertEqual(local.seen, [("GET", "/api/tags"), ("POST", path)])
-            # Distinct fixture token (different iat), not reused signed context.
-            now = int(time.time())
-            other = {"Payment-Context": jwt.encode({
-                "iat": now - 11, "nbf": now - 11, "exp": now + 99,
-                "aud": "https://inference.a-11-oy.com/v1/chat/completions",
-                "scheme": "exact", "amount": "20000",
-            }, private, algorithm="EdDSA", headers={"kid": "fixture"})}
             self.assertEqual(ask(origin, path, method="POST",
                                  body=b'{"model":"nemotron-3.5-super:cloud"}',
                                  headers=sign_binding(other, path=path, body=b'{"model":"nemotron-3.5-super:cloud"}'))[0], 404)
