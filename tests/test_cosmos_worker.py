@@ -1,4 +1,5 @@
 """Offline checks for the private receiver. No runtime imports or GPU job."""
+import hashlib
 import json
 from unittest.mock import patch
 
@@ -27,23 +28,44 @@ def test_private_mount_unavailable(tmp_path, monkeypatch):
         receiver.read_lease()
 
 
-def test_recheck_lease_and_runtime_revision():
+def test_recheck_lease_and_runtime_revision(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     worker = object.__new__(receiver.CosmosWorker)
     worker.uuid = "GPU-unit"
     worker.lease_id = "fixture"
+    worker.root = tmp_path / COSMOS_MODEL_SHA
+    worker.root.mkdir()
+    config = worker.root / "config.json"
+    config.write_bytes(b"{}")
+    manifest = {"config.json": hashlib.sha256(b"{}").hexdigest()}
+    raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    monkeypatch.setattr(receiver, "SNAPSHOT_DIGEST", hashlib.sha256(raw).hexdigest())
+    worker.files = receiver.verify_snapshot(worker.root)
+    worker.processor = SimpleNamespace(tokenizer=SimpleNamespace(name_or_path=str(worker.root)))
     worker.model = SimpleNamespace(device=SimpleNamespace(type="cuda"), training=False,
-                                   config=SimpleNamespace(_commit_hash=COSMOS_MODEL_SHA))
+                                   config=SimpleNamespace(name_or_path=str(worker.root)))
     with patch.object(receiver.time, "time", return_value=200), \
             patch.object(receiver, "read_lease", return_value=LEASE) as read:
+        worker._check()
+        worker.model.config._commit_hash = COSMOS_MODEL_SHA
         worker._check()
         worker.model.config._commit_hash = "main"
         with pytest.raises(RuntimeError):
             worker._check()
         worker.model.config._commit_hash = COSMOS_MODEL_SHA
+        for obj in (worker.processor.tokenizer, worker.model.config):
+            obj.name_or_path = "other"
+            with pytest.raises(RuntimeError, match="runtime snapshot changed"):
+                worker._check()
+            obj.name_or_path = str(worker.root)
+        config.write_bytes(b"changed")
+        with pytest.raises(RuntimeError, match="runtime snapshot changed"):
+            worker._check()
+        with pytest.raises(RuntimeError, match="snapshot mismatch"):
+            receiver.verify_snapshot(worker.root)
         read.return_value = LEASE | {"lease_id": "new"}
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError, match="lease changed"):
             worker._check()
 
 
@@ -59,3 +81,16 @@ def test_handler_checks_lease_after_generation():
         check.side_effect = [None, RuntimeError("lost lease")]
         with pytest.raises(RuntimeError):
             worker.handle(body)
+
+
+def test_refuse_alias_and_unrecognized_snapshot_files(tmp_path):
+    with pytest.raises(RuntimeError, match="unexpected snapshot"):
+        receiver.verify_snapshot(tmp_path / "main")
+    root = tmp_path / COSMOS_MODEL_SHA
+    root.mkdir()
+    (root / "adapter_config.json").write_bytes(b"{}")
+    with pytest.raises(RuntimeError, match="snapshot mismatch"):
+        receiver.verify_snapshot(root)
+    (root / "extra").mkdir()
+    with pytest.raises(RuntimeError, match="invalid snapshot entry"):
+        receiver.verify_snapshot(root)

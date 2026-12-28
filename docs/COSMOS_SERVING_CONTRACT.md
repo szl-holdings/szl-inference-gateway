@@ -36,6 +36,19 @@ must stay stopped because only the origin verifies payment.
 
 Prestage the exact model and processor in the trusted Hub cache. Loading is
 offline, without remote code. Only one GPU is visible in this replica.
+
+Mount the staged snapshot read-only for the worker. The worker checks the
+snapshot directory name and the SHA-256 manifest before loading. It loads
+both the processor and model from that directory and rechecks their paths
+and file metadata around generation. A conflicting revision is rejected
+even when the files match. The cache must remain under operator control.
+
+To reproduce the digest from an independently verified copy of the pinned
+snapshot, hash every top-level runtime file with SHA-256. Omit only
+`.gitattributes` and `README.md`. Encode the filename to lowercase hex digest
+mapping as UTF-8 JSON using sorted keys, ASCII escaping and no whitespace
+or trailing newline. SHA-256 of those bytes must equal `SNAPSHOT_DIGEST`.
+Never refresh this value from an unverified serving cache.
 The scheduler supplies a root-owned read-only /run/szl/cosmos/lease.json in a
 trusted directory. The five profile fields are supplemented with a lease_id
 and integer issued_at and expires_at UTC seconds. Renew within 300 seconds

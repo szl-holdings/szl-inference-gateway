@@ -1,7 +1,9 @@
 """Private Ray Serve receiver for the authenticated origin. No public listener."""
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import stat
@@ -56,9 +58,54 @@ def decode_image(raw):
         return image.convert("RGB")
 
 
+# SHA-256 of the canonical filename -> SHA-256 map for the runtime snapshot.
+# Exclude only repository documentation. Additional model inputs must fail closed.
+SNAPSHOT_DIGEST = "6d283493c55895a9107e681bad50d691861edb885388f6e04fb3e4fe5a911ff3"
+
+
+def _inventory(root):
+    if root.name != COSMOS_MODEL_SHA or root.is_symlink():
+        raise RuntimeError("unexpected snapshot")
+    files = {}
+    for path in root.iterdir():
+        if path.name in {".gitattributes", "README.md"}:
+            continue
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError("invalid snapshot entry")
+        files[path.name] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return files
+
+
+def verify_snapshot(root):
+    """Hash once before loading. Detect file changes during hashing and use."""
+    files = _inventory(root)
+    hashes = {}
+    for name in files:
+        with (root / name).open("rb") as stream:
+            hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    raw = json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()
+    if hashlib.sha256(raw).hexdigest() != SNAPSHOT_DIGEST or _inventory(root) != files:
+        raise RuntimeError("snapshot mismatch")
+    return files
+
+
+def _runtime_revision(root, files, model, processor):
+    # Newer Transformers no longer retains _commit_hash on the model config.
+    # Require the verified local inputs and both loader identities in all versions.
+    if (_inventory(root) != files or model.config.name_or_path != str(root)
+            or processor.tokenizer.name_or_path != str(root)):
+        raise RuntimeError("runtime snapshot changed")
+    declared = getattr(model.config, "_commit_hash", None)
+    if declared is not None and declared != root.name:
+        raise RuntimeError("runtime revision changed")
+    return root.name
+
+
 class CosmosWorker:
     def __init__(self):
         import torch
+        from huggingface_hub import snapshot_download
         from transformers import AutoModelForMultimodalLM, AutoProcessor
 
         if torch.cuda.device_count() != 1:
@@ -69,19 +116,28 @@ class CosmosWorker:
         uuid = str(device.uuid)
         self.uuid = uuid if uuid.startswith("GPU-") else "GPU-" + uuid
         self.lease_id = admit(read_lease(), self.uuid, time.time())
-        options = dict(revision=COSMOS_MODEL_SHA, local_files_only=True, trust_remote_code=False)
-        self.processor = AutoProcessor.from_pretrained(COSMOS_MODEL_ID, **options)
+        self.root = Path(snapshot_download(
+            COSMOS_MODEL_ID, revision=COSMOS_MODEL_SHA, local_files_only=True,
+        ))
+        self.files = verify_snapshot(self.root)
+        options = dict(local_files_only=True, trust_remote_code=False)
+        self.processor = AutoProcessor.from_pretrained(str(self.root), **options)
+        self._check_lease()
         self.model = AutoModelForMultimodalLM.from_pretrained(
-            COSMOS_MODEL_ID, **options, use_safetensors=True, dtype=torch.bfloat16,
+            str(self.root), **options, use_safetensors=True, dtype=torch.bfloat16,
             device_map={"": 0},
         ).eval()
         self._check()
 
-    def _check(self):
+    def _check_lease(self):
         lease = read_lease()
         if admit(lease, self.uuid, time.time()) != self.lease_id:
             raise RuntimeError("lease changed")
-        revision = getattr(self.model.config, "_commit_hash", None)
+        return lease
+
+    def _check(self):
+        lease = self._check_lease()
+        revision = _runtime_revision(self.root, self.files, self.model, self.processor)
         health = self.model.device.type == "cuda" and not self.model.training
         profile = evaluate_cosmos_readiness(
             [COSMOS_MODEL_ID], backend_healthy=health, lease_receipt=lease,
