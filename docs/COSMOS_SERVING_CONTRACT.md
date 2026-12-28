@@ -35,7 +35,12 @@ Never publish the receiver or Ray dashboard. Without isolation the receiver
 must stay stopped because only the origin verifies payment.
 
 Prestage the exact model and processor in the trusted Hub cache. Loading is
-offline, without remote code. Only one GPU is visible in this replica.
+offline, without remote code. The model loader sets `use_kernels=False` so that
+Transformers uses its built-in implementations. A local model snapshot alone
+does not supply optional Hub kernels such as `kernels-community/rotary`.
+Check a cold model load and bounded generation with network access disabled.
+A direct hardware check cannot qualify a serving worker or replace the
+lease and authenticated origin checks. Only one GPU is visible in this replica.
 
 Mount the staged snapshot read-only for the worker. The worker checks the
 snapshot directory name and the SHA-256 manifest before loading. It loads
