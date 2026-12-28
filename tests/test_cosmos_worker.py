@@ -94,3 +94,43 @@ def test_refuse_alias_and_unrecognized_snapshot_files(tmp_path):
     (root / "extra").mkdir()
     with pytest.raises(RuntimeError, match="invalid snapshot entry"):
         receiver.verify_snapshot(root)
+
+
+def test_offline_constructor_disables_external_kernel_resolution(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    root = tmp_path / COSMOS_MODEL_SHA
+    root.mkdir()
+    monkeypatch.setattr(receiver, "SNAPSHOT_DIGEST", hashlib.sha256(b"{}").hexdigest())
+    snapshot = Mock(return_value=str(root))
+    processor = Mock()
+    processor.from_pretrained.return_value.tokenizer.name_or_path = str(root)
+    loader = Mock()
+    model = loader.from_pretrained.return_value.eval.return_value
+    model.config = SimpleNamespace(name_or_path=str(root))
+    model.device.type = "cuda"
+    model.training = False
+    gpu = SimpleNamespace(name="Blackwell", uuid="GPU-unit")
+    cuda = SimpleNamespace(device_count=lambda: 1, get_device_properties=lambda index: gpu)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda, bfloat16="bf16"))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(snapshot_download=snapshot))
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
+        AutoProcessor=processor, AutoModelForMultimodalLM=loader,
+    ))
+    with patch.object(receiver.time, "time", return_value=200), \
+            patch.object(receiver, "read_lease", return_value=LEASE) as read:
+        read.return_value = LEASE | {"busy": True}
+        with pytest.raises(ValueError, match="invalid lease"):
+            receiver.CosmosWorker()
+        snapshot.assert_not_called()
+        loader.from_pretrained.assert_not_called()
+        read.return_value = LEASE
+        receiver.CosmosWorker()
+    snapshot.assert_called_once_with(COSMOS_MODEL_ID, revision=COSMOS_MODEL_SHA, local_files_only=True)
+    processor.from_pretrained.assert_called_once_with(str(root), local_files_only=True, trust_remote_code=False)
+    loader.from_pretrained.assert_called_once_with(
+        str(root), local_files_only=True, trust_remote_code=False, use_safetensors=True,
+        dtype="bf16", use_kernels=False, device_map={"": 0},
+    )
