@@ -125,7 +125,8 @@ class CosmosWorker:
         self._check_lease()
         self.model = AutoModelForMultimodalLM.from_pretrained(
             str(self.root), **options, use_safetensors=True, dtype=torch.bfloat16,
-            device_map={"": 0},
+            # Keep the verified snapshot self-contained even when Hub kernels are installed.
+            use_kernels=False, device_map={"": 0},
         ).eval()
         self._check()
 
