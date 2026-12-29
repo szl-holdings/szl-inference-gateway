@@ -30,7 +30,11 @@ from szl_inference_gateway.origin_gate import (  # noqa: E402
     authorize_payment_context,
     load_origin_gate_secret,
 )
-
+from szl_inference_gateway.payment_context_shadow import (  # noqa: E402
+    MAX_JWKS_BYTES,
+    EvidenceHold,
+    _pinned_keys,
+)
 from szl_inference_gateway.replay_store import SQLiteReplayCache  # noqa: E402
 from szl_inference_gateway.cosmos_wire import checked_response, parse_request  # noqa: E402
 
@@ -377,6 +381,22 @@ class OriginServer(ThreadingHTTPServer):
         self.jwks_sha256 = jwks_sha256
 
 
+def validate_paid_config(jwks: bytes, digest: str) -> None:
+    """Validate local admission inputs without a listener, request or token."""
+    if load_origin_gate_secret() is None:
+        raise EvidenceHold("ORIGIN_GATE_KEY_UNAVAILABLE")
+
+    keys = _pinned_keys(jwks, digest)
+    try:
+        from jwt import PyJWK
+
+        for key in keys.values():
+            PyJWK.from_dict(key)
+    except Exception:
+        # Verifier import and conversion failures must not disclose key material.
+        raise EvidenceHold("JWT_VERIFIER_UNAVAILABLE") from None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--listen-host", default=os.environ.get("ORIGIN_GATE_HOST", "127.0.0.1"))
@@ -394,6 +414,11 @@ def main() -> None:
     )
     parser.add_argument("--replay-db", default=os.environ.get("ORIGIN_REPLAY_DB"),
                         help="Absolute path to a provisioned single-host payment replay ledger.")
+    paid = parser.add_mutually_exclusive_group()
+    paid.add_argument("--check-paid-config", action="store_true",
+                      help="Validate local payment keys and exit before opening a listener.")
+    paid.add_argument("--require-paid-config", action="store_true",
+                      help="Require local payment keys to validate before listening.")
     args = parser.parse_args()
     try:
         if args.ollama_profile is not None and args.ollama_catalog is None:
@@ -416,9 +441,25 @@ def main() -> None:
     if not jwks_file or not jwks_sha256:
         raise SystemExit("PAYMENT_CONTEXT_GATE_CONFIG_REQUIRED")
     try:
-        jwks = Path(jwks_file).read_bytes()
+        with Path(jwks_file).open("rb") as stream:
+            jwks = stream.read(MAX_JWKS_BYTES + 1)
     except OSError as exc:
         raise SystemExit("PAYMENT_CONTEXT_JWKS_UNAVAILABLE") from exc
+
+    try:
+        validate_paid_config(jwks, jwks_sha256)
+    except EvidenceHold as exc:
+        if args.check_paid_config or args.require_paid_config:
+            raise SystemExit(str(exc)) from None
+        # A partially usable key set must never enable paid requests in metadata mode.
+        jwks = b""
+        status = "metadata_only"
+    else:
+        if args.check_paid_config:
+            print(json.dumps({"paid_config": "validated"}))
+            return
+        status = "ready"
+
     server = OriginServer(
         (args.listen_host, args.listen_port),
         OriginHandler,
@@ -429,7 +470,7 @@ def main() -> None:
         jwks_bytes=jwks,
         jwks_sha256=jwks_sha256,
     )
-    print(json.dumps({"origin_gate": "ready", "listen_port": args.listen_port, "backend_port": pin.port}), flush=True)
+    print(json.dumps({"origin_gate": status, "listen_port": args.listen_port, "backend_port": pin.port}), flush=True)
     server.serve_forever()
 
 
