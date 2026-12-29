@@ -96,15 +96,21 @@ def generation_pair():
         worker.calls = []
         worker.reply = OUTPUT
         worker.content_types = ("application/json",)
-        def ask(token, data=INPUT, route=COSMOS_ROUTE):
-            conn = http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=3)
+        def ask(token, data=INPUT, route=COSMOS_ROUTE, timeout=3):
+            conn = http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=timeout)
             try:
                 headers = {"Payment-Context": token, "Content-Type": "application/json", "Connection": "close"}
                 if token:
                     headers = sign_binding(headers, path=route, body=raw(data))
                 conn.request("POST", route, raw(data), headers)
-                response = conn.getresponse()
-                return response.status, json.loads(response.read())
+                # The body can arrive before slot release. Keep a duplicate
+                # descriptor to observe the server closing after handler exit.
+                with conn.sock.dup() as sock:
+                    sock.settimeout(timeout)
+                    response = conn.getresponse()
+                    result = json.loads(response.read())
+                    assert sock.recv(1) == b""
+                    return response.status, result
             finally:
                 conn.close()
 
@@ -147,7 +153,7 @@ def test_busy_cosmos_preserves_context_and_isolates_text(generation_pair):
     worker.hold_first = True
     first, waiting = issue(age=1), issue(age=2)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(ask, first)
+        pending = pool.submit(ask, first, timeout=12)
         try:
             assert worker.entered.wait(timeout=3)
             status, result = ask(waiting)
@@ -170,6 +176,36 @@ def test_busy_cosmos_preserves_context_and_isolates_text(generation_pair):
     assert ask(waiting) == (200, OUTPUT)
     assert ask(waiting)[0] == 403
     assert len(worker.calls) == 2
+
+
+@pytest.mark.parametrize("status", [200, 503])
+def test_client_disconnect_does_not_send_twice(status, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    handler = object.__new__(origin_proxy.OriginHandler)
+    handler.path = COSMOS_ROUTE
+    handler.headers = {"Content-Type": "application/json"}
+    handler.server = SimpleNamespace(
+        cosmos_slot=threading.BoundedSemaphore(1),
+        cosmos_pin=origin_proxy.PinnedOrigin("http", "127.0.0.1", 11437),
+    )
+    handler._read_post_body = lambda: raw(INPUT)
+    handler._paid_post = lambda path, body: handler._backend("POST", path, body)
+    handler._send = Mock(side_effect=BrokenPipeError())
+    backend = Mock()
+    response = backend.getresponse.return_value
+    response.status = status
+    response.headers.get_all.return_value = ["application/json"]
+    response.read.return_value = raw(OUTPUT)
+    monkeypatch.setattr(origin_proxy.http.client, "HTTPConnection", Mock(return_value=backend))
+    with pytest.raises(BrokenPipeError):
+        handler.do_POST()
+    handler._send.assert_called_once()
+    assert handler._send.call_args.args[0] == status
+    backend.close.assert_called_once()
+    assert handler.server.cosmos_slot.acquire(blocking=False)
+    handler.server.cosmos_slot.release()
 
 
 def test_exception_releases_cosmos_capacity():
