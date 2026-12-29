@@ -82,3 +82,64 @@ digest. Restart the proxy in staging, check `/health` and `/v1/models`, and
 repeat the signed chat test for the new ID before deployment. The old pin
 file fails startup. An absent or mismatched tag blocks catalog readiness
 and requests for that model. The proxy never substitutes Ultra.
+
+## Offline mixed-profile checks
+
+Run `python -m szl_inference_gateway.mixed_evidence` in an installed checkout.
+None of the commands connect to an origin or authorize a payment. Use a new
+private directory per observation. Keep the independently approved pins,
+the original plan and the client's records under operator control.
+
+### Compare public client compatibility first
+
+Save the public OpenAI model-list JSON as `public.json`. Run this command
+before considering any traffic change.
+
+```sh
+python -m szl_inference_gateway.mixed_evidence compare --catalog public.json
+```
+
+The comparison uses exact IDs. It reports how many IDs a replacement would
+retire and which required IDs are missing. A nonzero retirement count needs
+a client migration or continued service for those IDs. It is unsafe to
+replace an unrelated model behind an existing name. Exit 0 here only means
+the two sets of names match. Digests and execution are checked separately.
+
+### Check responses from an approved independent client
+
+1. Capture a fresh successful `GET /v1/models` body from the private mixed
+   candidate in `before.json`. With the approved eight-key pin file, issue
+   one plan immediately before the test. Use an unused path and retain the
+   unmodified output separately from the client's evidence.
+2. Each entry in `plan.json` under `challenges` maps one exact request model
+   to the expected text. The authorized client must make an independent,
+   non-streaming chat request for each exact model, asking it to return only
+   that text. Do not route to a fallback. Keep only the HTTP status and
+   original parsed JSON body per model in the private `replies.json` object.
+   The format is `{"<exact model ID>":{"status":200,"body":{...}}, ...}`.
+   Preserve response fields and reject duplicate JSON keys at capture.
+   Never include request headers or credentials. This step requires its own
+   authorization. Issuing a plan cannot spend funds.
+3. Capture a second successful list from the same origin as `after.json`
+   after all responses. Check within 30 minutes of issue.
+
+```sh
+umask 077
+python -m szl_inference_gateway.mixed_evidence issue --pins pins.json --before before.json > plan.json
+# Only proceed after exit 0 and independent capture of the eight replies and final list.
+python -m szl_inference_gateway.mixed_evidence check --pins pins.json --plan plan.json --after after.json --replies replies.json
+```
+
+Exit 2 means a mismatch or unusable input. Exit 0 on `check` requires stable
+digests and creation times, eight unique challenges, eight HTTP 200 responses,
+and one completed assistant choice with the exact content per model. Only
+the two cloud reply labels can drop `:cloud`. An exact echo can fail for a
+healthy model. Preserve failures for review and never edit the response.
+
+The files are unsigned. Consistency cannot establish capture provenance,
+provider identity, hardware placement, source revision, settlement, or
+production authorization. The same plan can be checked again within the
+window. A fresh run needs a fresh plan. Independently retain the protected
+client's request and settlement receipts and verify the deployment before
+cutover. Neither a consistent synthetic fixture nor a private provider call
+establishes paid-route operation.
