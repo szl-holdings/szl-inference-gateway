@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -125,12 +126,12 @@ def test_whole_process_cap_boundary():
 
 
 def ready():
-    return evaluate_cosmos_readiness(
-        [COSMOS_MODEL_ID],
-        backend_healthy=True,
-        lease_receipt={"state": "LEASED", "gpu_uuid": "GPU-1234", "owner": "cosmos", "dedicated": True, "busy": False},
-        served_model_revisions={COSMOS_MODEL_ID: COSMOS_MODEL_SHA},
-    )
+    with patch("szl_inference_gateway.cosmos_profile.time.time", return_value=1000):
+        return evaluate_cosmos_readiness(
+            [COSMOS_MODEL_ID], backend_healthy=True,
+            lease_receipt=lease(), observed_gpu_uuid="GPU-1234",
+            served_model_revisions={COSMOS_MODEL_ID: COSMOS_MODEL_SHA},
+        )
 
 
 def lease(**over):
@@ -175,6 +176,8 @@ def test_lease_deadline_uses_cache_free_upper_bound():
         ({"expires_at": 1001.0}, 1000, "LEASE_WINDOW_INVALID"),
         ({"dedicated": False}, 1000, "LEASE_NOT_DEDICATED"),
         ({"busy": True}, 1000, "LEASE_NOT_DEDICATED"),
+        ({"lease_id": " "}, 1000, "LEASE_IDENTITY_INVALID"),
+        ({"gpu_uuid": "GPU-"}, 1000, "LEASE_IDENTITY_INVALID"),
     ],
 )
 def test_lease_rules_not_weakened(lease_over, now, reason):

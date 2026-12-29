@@ -9,7 +9,9 @@ from pathlib import Path
 import stat
 import time
 
-from .cosmos_profile import COSMOS_MODEL_ID, COSMOS_MODEL_SHA, evaluate_cosmos_readiness
+from .cosmos_profile import (
+    COSMOS_MODEL_ID, COSMOS_MODEL_SHA, current_lease_id, evaluate_cosmos_readiness,
+)
 from .cosmos_wire import _object, parse_request, checked_response
 
 LEASE = Path("/run/szl/cosmos/lease.json")
@@ -29,16 +31,8 @@ def read_lease() -> dict:
 
 
 def admit(lease, uuid, now):
-    if type(lease) is not dict or not isinstance(uuid, str) or not uuid.startswith("GPU-"):
-        raise ValueError("missing lease or device")
-    start, end = lease.get("issued_at"), lease.get("expires_at")
-    lease_id = lease.get("lease_id")
-    if (not isinstance(lease_id, str) or not lease_id.strip()
-            or type(start) is not int or type(end) is not int
-            or not start <= now < end or end - start > 300
-            or lease.get("gpu_uuid") != uuid or lease.get("state") != "LEASED"
-            or lease.get("owner") != "cosmos" or lease.get("dedicated") is not True
-            or lease.get("busy") is not False):
+    lease_id = current_lease_id(lease, uuid, now)
+    if lease_id is None:
         raise ValueError("invalid lease")
     return lease_id
 
@@ -142,6 +136,7 @@ class CosmosWorker:
         health = self.model.device.type == "cuda" and not self.model.training
         profile = evaluate_cosmos_readiness(
             [COSMOS_MODEL_ID], backend_healthy=health, lease_receipt=lease,
+            observed_gpu_uuid=self.uuid,
             served_model_revisions={COSMOS_MODEL_ID: revision},
         )
         if profile["state"] != "READY":
