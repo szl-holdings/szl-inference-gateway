@@ -27,8 +27,7 @@ profile to its separately approved, nonzero Ollama manifest SHA-256
 destinations. The process reads the file at startup. A profile option
 without a pin file is invalid. Mount the file read-only and provision private
 loopback backends outside this proxy. No catalog file and no profile option
-continues to use the existing single llama.cpp backend; the forever-home
-boot recipe remains unchanged.
+continues to use the existing single llama.cpp backend; the legacy recipe runs only in single-backend mode. It refuses either catalog environment variable before starting setup.
 
 `GET /v1/models` returns all exact IDs of the selected profile with their
 modification timestamps and manifest digests only when every required tag
@@ -143,3 +142,69 @@ window. A fresh run needs a fresh plan. Independently retain the protected
 client's request and settlement receipts and verify the deployment before
 cutover. Neither a consistent synthetic fixture nor a private provider call
 establishes paid-route operation.
+
+## Private split deployment
+
+The single-backend recipe starts Bonsai on 11435. Do not run it in an
+Ollama deployment. The private Pod below gives the six local models and
+two cloud tags their own Ollama daemons, sharing only the Pod network.
+The host listeners remain untouched. The paid gate listens on 127.0.0.1
+port 11434 inside the Pod. There is no host port, Service, tunnel or public
+route. Render on the release control plane with an installed checkout.
+
+```sh
+python3 -m szl_inference_gateway.split_pod render \
+  --ollama-image "$APPROVED_OLLAMA_IMAGE" \
+  --gateway-image "$APPROVED_GATEWAY_IMAGE" > mixed-origin.json
+```
+
+Use immutable repository/image@sha256 references for both images. A digest
+alone cannot establish approval. Validate image provenance and use an Ollama
+release supporting [local-only mode](https://docs.ollama.com/faq). The
+gateway image needs the current package installed with origin-shadow
+dependencies, Python 3.12 or newer and the checkout as its working directory.
+It must include the recipe directory, including entrypoint.sh for the origin
+port check. All containers run as UID and GID 10001. Run the following only
+against the selected private release namespace with capacity assigned.
+
+```sh
+kubectl --context "$RELEASE_CONTEXT" --namespace "$STAGING_NAMESPACE" create \
+  --dry-run=server -f mixed-origin.json
+```
+
+### Required inputs
+
+- Reserve one NVIDIA GPU on the approved node pool. Ensure the provider
+  supports the [shared Pod network](https://kubernetes.io/docs/concepts/workloads/pods/)
+  and GPU resource limits. No model loads or downloads are performed by the
+  renderer. It does not reserve a GPU.
+- Provision separate private claims named local-ollama and cloud-ollama.
+  Each mounts at /home/ollama/.ollama. The first holds all six approved
+  local manifests and blobs. The second holds the two cloud tags and the
+  service identity approved for that provider. Both must be usable by the
+  non-root account. The first daemon disables cloud operation. Keep the
+  second daemon isolated from the local weights.
+- Use the ConfigMap approved-eight with catalog.json from an independent
+  manifest approval. Supply secret paid-jwks with keys.json, and secret
+  paid-origin with PAYMENT_CONTEXT_JWKS_SHA256 and ORIGIN_GATE_HMAC_SECRET.
+  Provision these through the release environment. Only the gateway receives
+  those references. Keep private inputs out of rendered files.
+- Provision an exclusive origin-replay claim. Its root must be private
+  (0700, owner UID 10001). Initialize a new ledger once using
+  `python3 -m szl_inference_gateway.replay_store --initialize /ledger/paid.sqlite`
+  as that user with the claim mounted. Preserve the ledger on restarts.
+  Use one gate and one writer. SQLite cannot coordinate independent copies.
+
+After the release owner admits the inputs and the server dry run succeeds,
+create the named private Pod through the deployment controller. The strict
+launcher checks the payment material and both pinned catalogs before binding.
+A slow daemon may cause a gateway restart during initial provisioning. The
+exec readiness probe checks the loopback catalog every ten seconds, rejects
+a missing or changed backend and never qualifies execution or payment.
+Investigate any persistent restart. Never resolve it by disabling admission.
+
+Use the independent client and the offline checks above against this private
+candidate before attaching an ingress. A passing readiness probe alone
+cannot authorize public traffic. Keep the original route and replay history
+available until client migration and the Hatun handoff are independently
+confirmed.
