@@ -10,7 +10,8 @@ import stat
 import time
 
 from .cosmos_profile import (
-    COSMOS_MODEL_ID, COSMOS_MODEL_SHA, current_lease_id, evaluate_cosmos_readiness,
+    COSMOS_MODEL_ID, COSMOS_MODEL_SHA, current_lease_id, current_reservation_id,
+    evaluate_cosmos_readiness,
 )
 from .cosmos_wire import _object, parse_request, checked_response
 
@@ -96,24 +97,76 @@ def _runtime_revision(root, files, model, processor):
     return root.name
 
 
-class CosmosWorker:
-    def __init__(self):
+class LeaseChanged(RuntimeError):
+    """Scheduler reassignment during discovery."""
+
+
+def _observed_uuid():
+    try:
         import torch
-        from huggingface_hub import snapshot_download
-        from transformers import AutoModelForMultimodalLM, AutoProcessor
 
         if torch.cuda.device_count() != 1:
             raise RuntimeError("one isolated GPU required")
         device = torch.cuda.get_device_properties(0)
         if "Blackwell" not in device.name:
             raise RuntimeError("Blackwell required")
+        if device.uuid is None:
+            raise RuntimeError("missing device UUID")
         uuid = str(device.uuid)
-        self.uuid = uuid if uuid.startswith("GPU-") else "GPU-" + uuid
-        self.lease_id = admit(read_lease(), self.uuid, time.time())
+        return uuid if uuid.startswith("GPU-") else "GPU-" + uuid
+    except Exception:
+        raise RuntimeError("device unavailable") from None
+
+
+def startup_device():
+    """Only discover hardware for a live reservation. Bind both reads to the device."""
+    record = read_lease()
+    reservation = current_reservation_id(record, time.time())
+    if reservation is None:
+        raise ValueError("invalid lease")
+    uuid = _observed_uuid()
+    admit(record, uuid, time.time())
+    if admit(read_lease(), uuid, time.time()) != reservation:
+        raise LeaseChanged("lease changed")
+    return uuid, reservation
+
+
+def main():
+    """Private scheduler preflight. Do not load weights or grant serving authority."""
+    try:
+        startup_device()
+    except FileNotFoundError:
+        result = "LEASE_MISSING"
+    except PermissionError:
+        result = "LEASE_UNTRUSTED"
+    except OSError:
+        result = "LEASE_UNAVAILABLE"
+    except ValueError:
+        result = "LEASE_INVALID"
+    except LeaseChanged:
+        result = "LEASE_CHANGED"
+    except RuntimeError:
+        result = "DEVICE_UNAVAILABLE"
+    else:
+        result = "LEASE_AND_DEVICE_MATCH"
+    print(json.dumps({"schema": "szl.cosmos.device-check/v1", "result": result,
+                      "serving_verified": False, "execution_authority": False}))
+    return 0 if result == "LEASE_AND_DEVICE_MATCH" else 1
+
+
+class CosmosWorker:
+    def __init__(self):
+        self.uuid, self.lease_id = startup_device()
+        import torch
+        from huggingface_hub import snapshot_download
+        from transformers import AutoModelForMultimodalLM, AutoProcessor
+
+        self._check_lease()
         self.root = Path(snapshot_download(
             COSMOS_MODEL_ID, revision=COSMOS_MODEL_SHA, local_files_only=True,
         ))
         self.files = verify_snapshot(self.root)
+        self._check_lease()
         options = dict(local_files_only=True, trust_remote_code=False)
         self.processor = AutoProcessor.from_pretrained(str(self.root), **options)
         self._check_lease()
@@ -200,3 +253,7 @@ def application(args):
     return serve.deployment(
         num_replicas=1, max_ongoing_requests=1, ray_actor_options={"num_gpus": 1}
     )(CosmosWorker).bind()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

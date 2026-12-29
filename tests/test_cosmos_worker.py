@@ -145,3 +145,101 @@ def test_offline_constructor_disables_external_kernel_resolution(tmp_path, monke
         str(root), local_files_only=True, trust_remote_code=False, use_safetensors=True,
         dtype="bf16", use_kernels=False, device_map={"": 0},
     )
+
+
+@pytest.mark.parametrize("bad", [None, {}, LEASE | {"busy": True},
+                                 LEASE | {"expires_at": 200}, LEASE | {"gpu_uuid": ""}])
+def test_unleased_start_never_imports_gpu_or_model_dependencies(bad, monkeypatch):
+    import builtins
+
+    original = builtins.__import__
+
+    def guard(name, *args, **kwargs):
+        if name in {"torch", "transformers", "huggingface_hub"}:
+            pytest.fail(f"imported {name} before lease admission")
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guard)
+    with patch.object(receiver.time, "time", return_value=200), \
+            patch.object(receiver, "read_lease", return_value=bad) as read:
+        if bad is None:
+            read.side_effect = FileNotFoundError("private mount")
+        with pytest.raises((FileNotFoundError, ValueError)):
+            receiver.CosmosWorker()
+
+
+@pytest.fixture
+def blackwell(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    gpu = SimpleNamespace(name="NVIDIA Blackwell", uuid="unit")
+    cuda = SimpleNamespace(device_count=lambda: 1, get_device_properties=lambda index: gpu)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
+    monkeypatch.setattr(receiver.time, "time", lambda: 200)
+    return gpu
+
+
+@pytest.mark.parametrize("change", [{"lease_id": "other"}, {"busy": True},
+                                    {"gpu_uuid": "GPU-other"}, {"expires_at": 200}])
+def test_discovery_rechecks_reservation_before_model_import(blackwell, change, monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "transformers", None)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", None)
+    with patch.object(receiver, "read_lease", side_effect=[LEASE, LEASE | change]) as read:
+        with pytest.raises((ValueError, RuntimeError)):
+            receiver.CosmosWorker()
+        assert read.call_count == 2
+
+
+def test_device_evidence_is_independent_of_scheduler(blackwell):
+    blackwell.uuid = "GPU-different"
+    with patch.object(receiver, "read_lease", return_value=LEASE):
+        with pytest.raises(ValueError, match="invalid lease"):
+            receiver.startup_device()
+
+
+def test_preflight_accepts_same_lease_renewal_without_serving(blackwell, capsys):
+    renewed = LEASE | {"issued_at": 190, "expires_at": 490}
+    with patch.object(receiver, "read_lease", side_effect=[LEASE, renewed]):
+        assert receiver.main() == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "schema": "szl.cosmos.device-check/v1", "result": "LEASE_AND_DEVICE_MATCH",
+        "serving_verified": False, "execution_authority": False,
+    }
+
+
+@pytest.mark.parametrize("error,reason", [
+    (FileNotFoundError("private"), "LEASE_MISSING"),
+    (PermissionError("private"), "LEASE_UNTRUSTED"),
+    (ValueError("private"), "LEASE_INVALID"),
+    (OSError("private"), "LEASE_UNAVAILABLE"),
+])
+def test_preflight_does_not_echo_lease_or_exception(error, reason, capsys):
+    with patch.object(receiver, "read_lease", side_effect=error):
+        assert receiver.main() == 1
+    out = capsys.readouterr()
+    assert not out.err
+    assert json.loads(out.out) == {
+        "schema": "szl.cosmos.device-check/v1", "result": reason,
+        "serving_verified": False, "execution_authority": False,
+    }
+
+
+@pytest.mark.parametrize("case", ["unavailable", "changed", "other", "expired"])
+def test_preflight_denies_device_errors_and_drift(case, blackwell, capsys):
+    second, reason = LEASE, "LEASE_INVALID"
+    if case == "unavailable":
+        blackwell.uuid = None
+        reason = "DEVICE_UNAVAILABLE"
+    elif case == "changed":
+        second = LEASE | {"lease_id": "reassigned"}
+        reason = "LEASE_CHANGED"
+    elif case == "other":
+        blackwell.uuid = "other"
+    else:
+        second = LEASE | {"expires_at": 200}
+    with patch.object(receiver, "read_lease", side_effect=[LEASE, second]):
+        assert receiver.main() == 1
+    assert json.loads(capsys.readouterr().out)["result"] == reason
