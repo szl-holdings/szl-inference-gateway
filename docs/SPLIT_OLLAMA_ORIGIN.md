@@ -109,9 +109,12 @@ the two sets of names match. Digests and execution are checked separately.
 For an existing Unity catalog, use the offline comparison below before a
 candidate can replace any live route. Save the original and proposed OpenAI
 model lists independently. This narrow check accepts the Unity list format
-with id, object, owned_by and optional engine. It rejects duplicate IDs,
-unknown fields, changes to the owner or engine of an existing model, missing
-models and unplanned additions. Kimi Pro and Nemotron 3.5 Super must have
+with id, object, owned_by and optional engine. Unity 1.7 Blackwell entries
+owned by `szl-blackwell-gpu` with an engine may also declare `route` and
+`noca_upstream_model` together. Compare captures from the same routing
+baseline. Changing, adding or removing either field on a preserved entry
+blocks the comparison. It also rejects duplicate IDs, unknown fields, changes
+to owner or engine, missing models and unplanned additions. Kimi Pro and Nemotron 3.5 Super must have
 their exact cloud IDs and cloud ownership. A local Nano alias cannot stand in
 for Super.
 

@@ -41,6 +41,53 @@ def test_update(codes, ok, removed, changed, extra):
     assert (result["removed"], result["changed"], result["unexpected"]) == (removed, changed, extra)
 
 
+def routed():
+    doc = catalog("ABS")
+    doc["data"][1].update(owned_by="szl-blackwell-gpu", engine="host", route="lane",
+                          noca_upstream_model="worker")
+    return doc
+
+
+@pytest.mark.parametrize("field", ["route", "noca_upstream_model", "engine"])
+def test_route_identity(field):
+    old, new = routed(), routed()
+    old["data"].pop()  # add Super while retaining the existing Blackwell mapping
+    assert compare(old, new)["compatible"]
+    new["data"][1][field] = "replacement"
+    result = compare(old, new)
+    assert not result["compatible"] and result["changed"] == 1
+
+
+def test_losing_or_adding_route_metadata_is_a_change():
+    old, new = routed(), routed()
+    for field in ("route", "noca_upstream_model"):
+        del new["data"][1][field]
+    for left, right in ((old, new), (new, old)):
+        result = compare(left, right)
+        assert not result["compatible"] and result["changed"] == 1
+
+
+@pytest.mark.parametrize("field", ["route", "noca_upstream_model", "engine"])
+def test_rejects_incomplete_route_and_invalid_values(field):
+    for value in (None, "", " ", 1, [], {}):
+        doc = routed()
+        doc["data"][1][field] = value
+        with pytest.raises(ValueError):
+            compare(routed(), doc)
+    doc = routed()
+    del doc["data"][1][field]
+    with pytest.raises(ValueError):
+        compare(doc, routed())
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_cloud_cannot_claim_blackwell_routing(index):
+    doc = catalog("ABS")
+    doc["data"][index].update(route="lane", noca_upstream_model="worker", engine="host")
+    with pytest.raises(ValueError):
+        compare(doc, doc)
+
+
 def test_preserves_engines_and_idempotence():
     old = catalog("ABS")
     old["data"][1]["engine"] = "local"
