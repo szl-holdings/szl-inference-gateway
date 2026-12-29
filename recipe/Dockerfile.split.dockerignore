@@ -1,0 +1,8 @@
+**
+!uv.lock
+!LICENSE
+!NOTICE
+!recipe/image_requirements.py
+!recipe/entrypoint.sh
+!recipe/origin_proxy.py
+!src/szl_inference_gateway/*.py

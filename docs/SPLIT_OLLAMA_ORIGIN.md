@@ -180,6 +180,29 @@ client's request and settlement receipts and verify the deployment before
 cutover. Neither a consistent synthetic fixture nor a private provider call
 establishes paid-route operation.
 
+## Private gateway image
+
+Build from the clean, reviewed repository root on a cloud builder. Use a
+Linux host with Docker BuildKit. The split Dockerfile has its own build
+context allowlist. Never put private inputs in the build tree.
+
+```sh
+docker build -f recipe/Dockerfile.split --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" -t split-gateway:check .
+```
+
+The image runs as 10001:10001 with the same command as the Pod. It uses a
+digest-pinned Python 3.13 runtime and installs only the CPython origin-shadow
+wheel closure with hashes from uv.lock. Changes to that closure require
+review of recipe/image_requirements.py. The application modules are copied
+into the isolated environment's site-packages. The Bonsai shell recipe is
+only read to check its port declaration.
+
+Hosted CI builds without pushing. It runs the isolated readiness command
+with a read-only filesystem and disabled network and checks that startup
+refuses absent pins. An image ID in a build log is local to that builder.
+The release controller must publish and attest the approved artifact,
+then supply its registry manifest digest and signed provenance for admission.
+
 ## Private split deployment
 
 The single-backend recipe starts Bonsai on 11435. Do not run it in an
@@ -199,7 +222,7 @@ Use immutable repository/image@sha256 references for both images. A digest
 alone cannot establish approval. Validate image provenance and use an Ollama
 release supporting [local-only mode](https://docs.ollama.com/faq). The
 gateway image needs the current package installed with origin-shadow
-dependencies, Python 3.12 or newer and the checkout as its working directory.
+dependencies, Python 3.12 or newer and the recipe under its working directory.
 It must include the recipe directory, including entrypoint.sh for the origin
 port check. All containers run as UID and GID 10001. Run the following only
 against the selected private release namespace with capacity assigned.
