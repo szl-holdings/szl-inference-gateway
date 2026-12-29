@@ -188,6 +188,7 @@ def test_client_disconnect_does_not_send_twice(status, monkeypatch):
     handler.headers = {"Content-Type": "application/json"}
     handler.server = SimpleNamespace(
         cosmos_slot=threading.BoundedSemaphore(1),
+        ollama_catalog=None,
         cosmos_pin=origin_proxy.PinnedOrigin("http", "127.0.0.1", 11437),
     )
     handler._read_post_body = lambda: raw(INPUT)
