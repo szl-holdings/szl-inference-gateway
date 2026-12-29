@@ -1,0 +1,168 @@
+"""The forever-home profile serves one pinned model from one constant address.
+
+The profile never widens the default origin: without it, port 28300 stays
+refused. Paid chat stays denied when no payment keys are configured.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "recipe"))
+sys.path.insert(0, str(ROOT / "src"))
+
+import origin_proxy
+from szl_inference_gateway.origin_allowlist import (
+    FOREVER_HOME,
+    FOREVER_HOME_MODEL,
+    OriginConfigError,
+    PinnedOrigin,
+    resolve_pinned_origin,
+)
+
+RECIPE = ROOT / "recipe" / "entrypoint.sh"
+PROFILE = "forever-home"
+
+
+class _Backend(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _reply(self) -> None:
+        self.server.seen.append((self.command, self.path))
+        status, body = self.server.replies.get(self.path, (404, b"{}"))
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = _reply
+
+    def log_message(self, *args) -> None:
+        return
+
+
+class _ReuseServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def _models(*names: str) -> bytes:
+    rows = [{"id": name, "object": "model", "meta": {"n_params": 1}, "path": "/private/file.gguf"} for name in names]
+    return json.dumps({"object": "list", "models": [{"name": "extra"}], "data": rows}).encode()
+
+
+def _server(**overrides) -> origin_proxy.OriginServer:
+    options = {"backend_port": None, "jwks_bytes": b"", "jwks_sha256": "0" * 64, "profile": PROFILE}
+    return origin_proxy.OriginServer(("127.0.0.1", 0), origin_proxy.OriginHandler, **{**options, **overrides})
+
+
+@pytest.fixture()
+def running():
+    backend = _ReuseServer((FOREVER_HOME.host, FOREVER_HOME.port), _Backend)
+    backend.seen = []
+    backend.replies = {"/health": (200, b'{"status":"ok"}'), "/v1/models": (200, _models(FOREVER_HOME_MODEL))}
+    proxy = _server()
+    for server in (backend, proxy):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield proxy.server_address[1], backend
+    finally:
+        for server in (proxy, backend):
+            server.shutdown()
+            server.server_close()
+
+
+def _call(port: int, method: str, target: str, body: bytes | None = None) -> tuple[int, dict]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        headers = {"Connection": "close"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        conn.request(method, target, body=body, headers=headers)
+        response = conn.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        conn.close()
+
+
+def test_profile_selects_one_constant_origin() -> None:
+    assert FOREVER_HOME == PinnedOrigin(scheme="http", host="127.0.0.1", port=28300)
+    assert resolve_pinned_origin(PROFILE, entrypoint=RECIPE) == FOREVER_HOME
+    assert resolve_pinned_origin(PROFILE, 28300, env_port="28300", entrypoint=RECIPE) == FOREVER_HOME
+
+
+@pytest.mark.parametrize(("port", "env_port"), [(11435, None), (None, "11435"), (28300, "11435"), (28301, None)])
+def test_profile_refuses_every_other_port(port, env_port) -> None:
+    with pytest.raises(OriginConfigError, match="^ORIGIN_BACKEND_PORT_NOT_ALLOWED$"):
+        resolve_pinned_origin(PROFILE, port, env_port=env_port, entrypoint=RECIPE)
+
+
+def test_default_origin_is_unchanged() -> None:
+    assert resolve_pinned_origin(None, 11435, entrypoint=RECIPE).port == 11435
+    with pytest.raises(OriginConfigError, match="^ORIGIN_BACKEND_PORT_NOT_ALLOWED$"):
+        resolve_pinned_origin(None, 28300, entrypoint=RECIPE)
+
+
+@pytest.mark.parametrize("name", ["", "Forever-Home", "forever-home ", "blackwell"])
+def test_unknown_profile_is_refused(name) -> None:
+    with pytest.raises(OriginConfigError, match="^ORIGIN_PROFILE_INVALID$"):
+        resolve_pinned_origin(name, entrypoint=RECIPE)
+
+
+@pytest.mark.parametrize("extra", [{"cosmos_backend_port": 18080}, {"ollama_catalog": object()}])
+def test_profile_cannot_be_combined_with_another_backend(extra) -> None:
+    with pytest.raises(OriginConfigError, match="^ORIGIN_PROFILE_CONFLICT$"):
+        _server(**extra)
+
+
+def test_ready_and_models_publish_only_the_pinned_name(running) -> None:
+    port, backend = running
+    status, body = _call(port, "GET", "/readyz")
+    assert (status, body["backend_ready"], body["execution_qualified"]) == (200, True, False)
+    assert _call(port, "GET", "/v1/models") == (
+        200, {"object": "list", "data": [{"id": FOREVER_HOME_MODEL, "object": "model"}]},
+    )
+    assert backend.seen == [("GET", "/health"), ("GET", "/v1/models")]
+
+
+@pytest.mark.parametrize("reply", [
+    (200, _models("another-model")),
+    (200, _models(FOREVER_HOME_MODEL, "another-model")),
+    (200, _models()),
+    (200, b'{"data":null}'),
+    (200, b"[]"),
+    (200, b"not json"),
+])
+def test_changed_backend_catalog_is_not_published(running, reply) -> None:
+    port, backend = running
+    backend.replies["/v1/models"] = reply
+    status, body = _call(port, "GET", "/v1/models")
+    assert status == 503
+    assert body == {"admission": {"state": "HOLD", "reason": "BACKEND_MODEL_MISMATCH"}}
+
+
+def test_backend_error_is_not_published(running) -> None:
+    port, backend = running
+    backend.replies["/v1/models"] = (500, b'{"error":"/private/file.gguf"}')
+    status, body = _call(port, "GET", "/v1/models")
+    assert status == 503
+    assert body == {"admission": {"state": "HOLD", "reason": "BACKEND_UNAVAILABLE"}}
+
+
+def test_chat_without_payment_keys_never_reaches_the_model(running) -> None:
+    port, backend = running
+    request = json.dumps({"model": FOREVER_HOME_MODEL, "messages": [{"role": "user", "content": "hi"}]}).encode()
+    status, body = _call(port, "POST", "/v1/chat/completions", request)
+    assert status == 403
+    assert body["admission"]["state"] == "HOLD"
+    assert backend.seen == []

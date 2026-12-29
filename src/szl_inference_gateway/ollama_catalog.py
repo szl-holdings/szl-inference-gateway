@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime
 from pathlib import Path
 
-from .origin_allowlist import OriginConfigError, PinnedOrigin
+from .origin_allowlist import FOREVER_HOME, OriginConfigError, PinnedOrigin
 
 # Only these two loopback sockets are admitted for this profile. Operator
 # configuration records manifest digests, never hosts, ports or replacement IDs.
@@ -108,7 +108,7 @@ class _ResponseSocket:
 
 
 def _probe(pin: PinnedOrigin, deadline: float, *, health: bool) -> dict:
-    if pin not in (LOCAL, CLOUD) or (health and pin != LOCAL):
+    if pin not in ((LOCAL, FOREVER_HOME) if health else (LOCAL, CLOUD)):
         raise CatalogError("OLLAMA_CATALOG_UNAVAILABLE")
     target = "/health" if health else "/api/tags"
     limit = 64 * 1024 if health else TAGS_LIMIT

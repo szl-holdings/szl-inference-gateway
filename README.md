@@ -57,6 +57,18 @@ still serve metadata when local validation fails and report `metadata_only`.
 A local check cannot establish agreement with the live Worker or payment
 settlement. See [the rollout order](docs/ORIGIN_BODY_SHA256_BINDING.md)
 and [the payment gate](docs/PAYMENT_CONTEXT_GATE.md).
+### forever-home profile
+
+`--profile forever-home` (or `ORIGIN_PROFILE=forever-home`) serves the shared
+`qwen4-35b-a3b-q4-test` server on `127.0.0.1:28300` instead of the recipe
+backend. The address is fixed in source; any other port is refused, and the
+profile cannot be combined with the Cosmos or Ollama catalog options.
+`GET /v1/models` lists that one model with no server details. If the backend
+serves anything else, it returns 503 `BACKEND_MODEL_MISMATCH`.
+
+Without valid payment keys the proxy starts as `metadata_only` and refuses
+chat. This profile does not establish payment, capacity or model quality.
+
 ## Cloudflare + x402 monetization
 
 The monetization worker is zone-wide: it follows any origin behind the zone automatically, so cutover to this origin was a single DNS record change (CNAME to the tunnel) and **rollback is the same single DNS PATCH back**. Pricing lives in the worker (USDC on Base, $0.02 per request). See the [Cloudflare monetization gateway docs](https://developers.cloudflare.com/monetization-gateway/) and the [x402 specification](https://github.com/x402-foundation/x402).
