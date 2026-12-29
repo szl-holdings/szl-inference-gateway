@@ -35,11 +35,12 @@ import math
 import re
 from collections.abc import Mapping
 
+from .cosmos_profile import MAX_LEASE_SECONDS, current_lease_id
+
 SHADOW_SCHEMA = "szl.gateway.prefix-locality-shadow/v1"
 LEASE_DEADLINE_SCHEMA = "szl.cosmos.lease-deadline/v1"
 VISITOR_CAP_BYTES = 28 * 2**30
 KV_DTYPE_BYTES = {"fp32": 4, "bf16": 2, "fp16": 2, "fp8": 1}
-MAX_LEASE_SECONDS = 300
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _BOOT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _WITNESS_KEYS = ("model_sha256", "tokenizer_sha256", "boot_id", "prefix_sha256", "claimed_prefix_tokens")
@@ -198,6 +199,8 @@ def _lease_window_ok(lease: object, now: object) -> tuple[bool, str]:
         and lease.get("busy") is False
     ):
         return False, "LEASE_NOT_DEDICATED"
+    if current_lease_id(lease, lease.get("gpu_uuid"), now) is None:
+        return False, "LEASE_IDENTITY_INVALID"
     return True, "LEASE_ACTIVE"
 
 

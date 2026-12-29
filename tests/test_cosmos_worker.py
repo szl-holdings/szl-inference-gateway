@@ -22,6 +22,17 @@ def test_refuse_bad_lease(change):
         receiver.admit(LEASE | change, "GPU-unit", 200)
 
 
+@pytest.mark.parametrize("now", [99.99, 250, True, float("nan"), float("inf"), None])
+def test_invalid_or_out_of_window_clock(now):
+    with pytest.raises(ValueError, match="invalid lease"):
+        receiver.admit(LEASE, "GPU-unit", now)
+
+
+def test_clock_window_is_half_open():
+    for now in (100, 100.1, 249.999):
+        assert receiver.admit(LEASE, "GPU-unit", now) == "fixture"
+
+
 def test_private_mount_unavailable(tmp_path, monkeypatch):
     monkeypatch.setattr(receiver, "LEASE", tmp_path / "missing")
     with pytest.raises(OSError):
