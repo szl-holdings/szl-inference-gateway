@@ -49,9 +49,19 @@ MAX_LEASE_SECONDS = 300
 
 def current_lease_id(lease: object, gpu_uuid: object, now: object) -> str | None:
     """Check the scheduler record against the observed device and UTC wall clock."""
-    if type(lease) is not dict or not isinstance(gpu_uuid, str) or not _GPU_UUID.fullmatch(gpu_uuid):
+    reservation = current_reservation_id(lease, now)
+    if reservation is None or not isinstance(gpu_uuid, str) or lease["gpu_uuid"] != gpu_uuid:
         return None
-    if (lease.get("gpu_uuid") != gpu_uuid or lease.get("state") != "LEASED"
+    return reservation
+
+
+def current_reservation_id(lease: object, now: object) -> str | None:
+    """Reject unusable scheduler records before discovery. No GPU match is implied."""
+    if type(lease) is not dict:
+        return None
+    claimed = lease.get("gpu_uuid")
+    if (not isinstance(claimed, str) or not _GPU_UUID.fullmatch(claimed)
+            or lease.get("state") != "LEASED"
             or lease.get("owner") != "cosmos" or lease.get("dedicated") is not True
             or lease.get("busy") is not False):
         return None

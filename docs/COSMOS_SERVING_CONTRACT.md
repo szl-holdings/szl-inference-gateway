@@ -64,3 +64,18 @@ rejects substitutions, animation and oversized decoded images.
 A missing lease or runtime is a deployment hold. Offline contract tests do
 not authorize traffic. Real GPU inference and an authenticated generation
 receipt remain required.
+
+## Private device preflight
+
+Inside the assigned replica, run `python -m szl_inference_gateway.cosmos_worker`
+before starting Ray Serve. The command reads the fixed scheduler mount, checks
+the reservation and discovers the single visible Blackwell device only if
+the first record is usable. It compares the device UUID with both scheduler
+reads. Renewal may extend the same reservation while its original record
+remains current. An expired record, reassignment or missing runtime stops
+startup. The receiver repeats the check independently.
+
+Exit 0 means `LEASE_AND_DEVICE_MATCH` at the time of the check. Exit 1
+indicates a hold. The JSON contains neither identifier. The command does
+not load weights, start a listener, issue a lease or verify real generation.
+Keep the serving and payment checks above in place.
