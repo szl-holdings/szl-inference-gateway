@@ -99,7 +99,11 @@ def test_paid_launch_and_standalone_metadata_report_distinct_states(config, caps
     assert json.loads(capsys.readouterr().out)["origin_gate"] == "metadata_only"
 
 
-def test_recipe_checks_before_downloads_and_enforces_each_launch(config):
+@pytest.mark.parametrize("port,reason", [
+    (None, "ORIGIN_GATE_KEY_UNAVAILABLE"),
+    ("11435", "COSMOS_BACKEND_PORT_INVALID"),
+])
+def test_recipe_checks_before_downloads_and_enforces_each_launch(config, port, reason):
     recipe = (ROOT / "recipe" / "entrypoint.sh").read_text()
     subprocess.run(["bash", "-n"], input=recipe, text=True, check=True)
     before_setup = recipe[:recipe.index('printf "nameserver')]
@@ -107,13 +111,16 @@ def test_recipe_checks_before_downloads_and_enforces_each_launch(config):
     launches = [line for line in recipe.splitlines() if "python3 recipe/origin_proxy.py" in line]
     assert len(launches) == 3
     assert all("--require-paid-config" in line for line in launches[1:])
-    del config["ORIGIN_GATE_HMAC_SECRET"]
+    if port is None:
+        del config["ORIGIN_GATE_HMAC_SECRET"]
+    else:
+        config["COSMOS_BACKEND_PORT"] = port
     config.update(PATH=os.environ["PATH"], CLOUDFLARED_TOKEN="synthetic")
     result = subprocess.run(
         ["bash", "-c", before_setup], cwd=ROOT, env=config, capture_output=True, text=True, timeout=10,
     )
     assert result.returncode != 0
-    assert result.stderr.strip() == "ORIGIN_GATE_KEY_UNAVAILABLE"
+    assert result.stderr.strip() == reason
 
 
 @pytest.mark.parametrize("option", STRICT_OPTIONS)
