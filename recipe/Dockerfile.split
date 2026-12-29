@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+FROM mirror.gcr.io/library/python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f AS base
+FROM base AS builder
+WORKDIR /build
+COPY uv.lock recipe/image_requirements.py ./
+RUN python -IB image_requirements.py uv.lock > requirements.txt && \
+    python -m venv --without-pip /opt/venv && \
+    python -m pip --isolated --disable-pip-version-check --python /opt/venv/bin/python \
+        install --no-cache-dir --only-binary=:all: --require-hashes -r requirements.txt && \
+    python -m pip --isolated --disable-pip-version-check --python /opt/venv/bin/python check
+COPY src/szl_inference_gateway/*.py /opt/venv/lib/python3.13/site-packages/szl_inference_gateway/
+
+FROM base
+WORKDIR /app
+COPY --from=builder /opt/venv /opt/venv
+COPY recipe/origin_proxy.py recipe/entrypoint.sh /app/recipe/
+COPY LICENSE NOTICE /app/
+USER 10001:10001
+ENV PATH="/opt/venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+# The single-backend entrypoint is read for its port declaration only.
+CMD ["python3", "-B", "recipe/origin_proxy.py", "--backend-port", "11435", "--ollama-profile", "mixed", "--ollama-catalog", "/pins/catalog.json", "--require-paid-config", "--require-ready-catalog", "--replay-db", "/ledger/paid.sqlite"]
