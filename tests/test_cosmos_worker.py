@@ -310,3 +310,17 @@ def test_snapshot_mount_unknown_fails_closed(tmp_path, error):
     with patch.object(receiver.os, "statvfs", side_effect=error):
         with pytest.raises(RuntimeError, match="^snapshot mount unavailable$"):
             receiver._require_readonly(tmp_path, {})
+
+
+def test_single_gpu_replica_has_bounded_router_queue(monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    fake_ray = Mock()
+    monkeypatch.setitem(sys.modules, "ray", fake_ray)
+    receiver.application({})
+    fake_ray.serve.deployment.assert_called_once_with(
+        num_replicas=1, max_ongoing_requests=1, max_queued_requests=1,
+        ray_actor_options={"num_gpus": 1},
+    )
+    fake_ray.serve.deployment.return_value.assert_called_once_with(receiver.CosmosWorker)

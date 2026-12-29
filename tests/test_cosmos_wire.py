@@ -1,5 +1,6 @@
 """Exercise the real payment gate against a temporary loopback Cosmos double."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import json
@@ -59,6 +60,11 @@ class Worker(BaseHTTPRequestHandler):
     def do_POST(self):
         self.server.calls.append((self.path, self.headers.get("Payment-Context"),
                                   json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+        if getattr(self.server, "hold_first", False) and len(self.server.calls) == 1:
+            self.server.entered.set()
+            if not self.server.release.wait(timeout=8):
+                self.send_error(503)
+                return
         payload = raw(self.server.reply)
         self.send_response(200)
         for value in self.server.content_types:
@@ -71,7 +77,8 @@ class Worker(BaseHTTPRequestHandler):
         pass
 
 
-def test_authenticated_generation_and_replay():
+@pytest.fixture
+def generation_pair():
     signing = Ed25519PrivateKey.generate()
     public = base64.urlsafe_b64encode(signing.public_key().public_bytes_raw()).decode().rstrip("=")
     jwks = raw({"keys": [dict(kty="OKP", crv="Ed25519", use="sig", alg="EdDSA", kid="fixture", x=public)]})
@@ -89,13 +96,13 @@ def test_authenticated_generation_and_replay():
         worker.calls = []
         worker.reply = OUTPUT
         worker.content_types = ("application/json",)
-        def ask(token, data=INPUT):
+        def ask(token, data=INPUT, route=COSMOS_ROUTE):
             conn = http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=3)
             try:
                 headers = {"Payment-Context": token, "Content-Type": "application/json", "Connection": "close"}
                 if token:
-                    headers = sign_binding(headers, path=COSMOS_ROUTE, body=raw(data))
-                conn.request("POST", COSMOS_ROUTE, raw(data), headers)
+                    headers = sign_binding(headers, path=route, body=raw(data))
+                conn.request("POST", route, raw(data), headers)
                 response = conn.getresponse()
                 return response.status, json.loads(response.read())
             finally:
@@ -104,28 +111,80 @@ def test_authenticated_generation_and_replay():
         for server in (worker, proxy):
             threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            assert ask("")[0] == 403
-            assert ask(issue("/v1/chat/completions"))[0] == 403
-            assert ask(issue(age=2), INPUT | {"max_new_tokens": 49})[0] == 400
-            assert worker.calls == []
-            token = issue()
-            assert ask(token) == (200, OUTPUT)
-            assert ask(token)[0] == 403
-            assert worker.calls == [("/generate", None, INPUT)]
-            worker.reply = OUTPUT | {"fallback": True, "answer": "sensitive upstream data"}
-            status, body = ask(issue(age=3))
-            assert status == 502 and "sensitive" not in str(body)
-            worker.reply = OUTPUT
-            for age, types in enumerate(((), ("text/plain",), ("application/json", "text/plain")), start=4):
-                worker.content_types = types
-                status, body = ask(issue(age=age))
-                assert status == 502 and body["admission"]["reason"] == "COSMOS_RESPONSE_UNVERIFIED"
-                assert OUTPUT["answer"] not in str(body)
-            worker.content_types = ("application/json; charset=utf-8",)
-            assert ask(issue(age=7)) == (200, OUTPUT)
+            yield worker, proxy, issue, ask
         finally:
             proxy.shutdown()
             worker.shutdown()
+
+
+def test_authenticated_generation_and_replay(generation_pair):
+    worker, _, issue, ask = generation_pair
+    assert ask("")[0] == 403
+    assert ask(issue("/v1/chat/completions"))[0] == 403
+    assert ask(issue(age=2), INPUT | {"max_new_tokens": 49})[0] == 400
+    assert worker.calls == []
+    token = issue()
+    assert ask(token) == (200, OUTPUT)
+    assert ask(token)[0] == 403
+    assert worker.calls == [("/generate", None, INPUT)]
+    worker.reply = OUTPUT | {"fallback": True, "answer": "sensitive upstream data"}
+    status, body = ask(issue(age=3))
+    assert status == 502 and "sensitive" not in str(body)
+    worker.reply = OUTPUT
+    for age, types in enumerate(((), ("text/plain",), ("application/json", "text/plain")), start=4):
+        worker.content_types = types
+        status, body = ask(issue(age=age))
+        assert status == 502 and body["admission"]["reason"] == "COSMOS_RESPONSE_UNVERIFIED"
+        assert OUTPUT["answer"] not in str(body)
+    worker.content_types = ("application/json; charset=utf-8",)
+    assert ask(issue(age=7)) == (200, OUTPUT)
+
+
+def test_busy_cosmos_preserves_context_and_isolates_text(generation_pair):
+    worker, proxy, issue, ask = generation_pair
+    worker.entered = threading.Event()
+    worker.release = threading.Event()
+    worker.hold_first = True
+    first, waiting = issue(age=1), issue(age=2)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(ask, first)
+        try:
+            assert worker.entered.wait(timeout=3)
+            status, result = ask(waiting)
+            assert (status, result) == (
+                503, {"admission": {"state": "HOLD", "reason": "COSMOS_ORIGIN_BUSY"}}
+            )
+            assert len(worker.calls) == 1
+            # Text still reaches its own authorization gate.
+            assert ask("", route="/v1/chat/completions")[0] == 403
+            conn = http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=3)
+            try:
+                conn.request("GET", "/livez")
+                assert conn.getresponse().status == 200
+            finally:
+                conn.close()
+        finally:
+            worker.release.set()
+        assert pending.result(timeout=3) == (200, OUTPUT)
+    assert ask(first)[0] == 403
+    assert ask(waiting) == (200, OUTPUT)
+    assert ask(waiting)[0] == 403
+    assert len(worker.calls) == 2
+
+
+def test_exception_releases_cosmos_capacity():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    handler = object.__new__(origin_proxy.OriginHandler)
+    handler.path = COSMOS_ROUTE
+    handler.server = SimpleNamespace(cosmos_slot=threading.BoundedSemaphore(1))
+    handler._read_post_body = lambda: raw(INPUT)
+    handler._paid_post = Mock(side_effect=[OSError("client detached"), None])
+    with pytest.raises(OSError):
+        handler.do_POST()
+    handler.do_POST()
+    assert handler._paid_post.call_count == 2
 
 
 @pytest.mark.parametrize("port", [True, "11436", 1023, 65536, 11434, 11435])

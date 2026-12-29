@@ -284,6 +284,20 @@ class OriginHandler(BaseHTTPRequestHandler):
         body = self._read_post_body()
         if body is None:
             return
+        if safe_path == "/v1/cosmos/generate":
+            # One private replica. Reject overload before consuming a signed
+            # context. Only the normal paid path can authorize a forward.
+            if not self.server.cosmos_slot.acquire(blocking=False):
+                self._deny("COSMOS_ORIGIN_BUSY", 503)
+                return
+            try:
+                self._paid_post(safe_path, body)
+            finally:
+                self.server.cosmos_slot.release()
+            return
+        self._paid_post(safe_path, body)
+
+    def _paid_post(self, safe_path: str, body: bytes) -> None:
         gate = authorize_payment_context(
             self.headers,
             method="POST",
@@ -386,6 +400,7 @@ class OriginServer(ThreadingHTTPServer):
         )
         _validate_ports(pin, address[1], cosmos_backend_port, ollama_catalog)
         self.health_slots = threading.BoundedSemaphore(MAX_ACTIVE_CATALOG_OPERATIONS)
+        self.cosmos_slot = threading.BoundedSemaphore(1)
         self.ollama_catalog = ollama_catalog
         self.replay_cache = ReplayCache() if replay_db is None else SQLiteReplayCache(replay_db)
         super().__init__(address, handler)

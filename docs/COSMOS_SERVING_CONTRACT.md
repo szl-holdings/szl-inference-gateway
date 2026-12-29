@@ -15,6 +15,24 @@ An explicit listener or Cosmos port takes precedence over its environment
 default. This check cannot verify port availability, lease ownership or
 successful inference.
 
+## Overload and retries
+
+Use a single origin process for the single private replica. After a bounded
+body read, at most one Cosmos POST per process can proceed to authorization
+and forwarding. An overlapping request receives HTTP 503 with reason
+`COSMOS_ORIGIN_BUSY` and `Retry-After: 1` before that attempt checks or
+consumes a payment context. Busy is independent of credential validity.
+No automatic retry or settlement occurs here. A later request must still
+pass every payment, binding, freshness and replay check. Text and health
+requests use separate capacity.
+
+Ray Serve also limits each router to one queued request and one ongoing
+request per replica. Use a Ray Serve version that supports
+[`max_queued_requests`](https://docs.ray.io/en/latest/serve/production-guide/best-practices.html).
+These limits are per process and per caller. They do not cancel a GPU
+operation on disconnect, reserve a device, or guarantee response time.
+Do not replay an ambiguous timeout or downstream failure.
+
 ## Bounded generation
 
 After payment authorization the origin requires application/json containing only
@@ -29,7 +47,7 @@ The loopback backend returns HTTP 200 application/json with only `model`,
 profile and the answer must be nonempty and at most 4096 characters.
 Only the JSON boolean false is accepted for fallback. Rejected responses do
 not relay upstream content. A payment context is consumed before input
-validation, so a rejected request cannot be retried with the same context.
+validation, so invalid input after authorization consumes the context.
 The integration test uses an ephemeral issuer and an isolated loopback fixture.
 No test provides deployment, real generation or lease evidence.
 
