@@ -1,6 +1,8 @@
 """Offline checks for the private receiver. No runtime imports or GPU job."""
 import hashlib
 import json
+import os
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -39,9 +41,15 @@ def test_private_mount_unavailable(tmp_path, monkeypatch):
         receiver.read_lease()
 
 
-def test_recheck_lease_and_runtime_revision(tmp_path, monkeypatch):
-    from types import SimpleNamespace
+@pytest.fixture
+def readonly_mount(monkeypatch):
+    # Only mock the platform syscall. Exercise real inventory and manifest checks.
+    flags = SimpleNamespace(f_flag=os.ST_RDONLY)
+    monkeypatch.setattr(receiver.os, "statvfs", lambda path: flags)
+    return flags
 
+
+def test_recheck_lease_and_runtime_revision(tmp_path, monkeypatch, readonly_mount):
     worker = object.__new__(receiver.CosmosWorker)
     worker.uuid = "GPU-unit"
     worker.lease_id = "fixture"
@@ -61,6 +69,10 @@ def test_recheck_lease_and_runtime_revision(tmp_path, monkeypatch):
         worker._check()
         worker.model.config._commit_hash = COSMOS_MODEL_SHA
         worker._check()
+        readonly_mount.f_flag = 0
+        with pytest.raises(RuntimeError, match="writable snapshot mount"):
+            worker._check()
+        readonly_mount.f_flag = os.ST_RDONLY
         worker.model.config._commit_hash = "main"
         with pytest.raises(RuntimeError):
             worker._check()
@@ -107,9 +119,9 @@ def test_refuse_alias_and_unrecognized_snapshot_files(tmp_path):
         receiver.verify_snapshot(root)
 
 
-def test_offline_constructor_disables_external_kernel_resolution(tmp_path, monkeypatch):
+@pytest.mark.parametrize("writable_at", [None, "start", "hash", "processor"])
+def test_offline_constructor_disables_external_kernel_resolution(tmp_path, monkeypatch, readonly_mount, writable_at):
     import sys
-    from types import SimpleNamespace
     from unittest.mock import Mock
 
     root = tmp_path / COSMOS_MODEL_SHA
@@ -138,6 +150,32 @@ def test_offline_constructor_disables_external_kernel_resolution(tmp_path, monke
         snapshot.assert_not_called()
         loader.from_pretrained.assert_not_called()
         read.return_value = LEASE
+
+        def remount(*args, **kwargs):
+            readonly_mount.f_flag = 0
+            return processor.from_pretrained.return_value
+
+        if writable_at == "start":
+            readonly_mount.f_flag = 0
+            monkeypatch.setattr(receiver, "verify_snapshot", lambda _: pytest.fail("hashed a writable cache"))
+        elif writable_at == "hash":
+            original = receiver.verify_snapshot
+
+            def verify(path):
+                files = original(path)
+                remount()
+                return files
+
+            monkeypatch.setattr(receiver, "verify_snapshot", verify)
+        elif writable_at == "processor":
+            processor.from_pretrained.side_effect = remount
+
+        if writable_at:
+            with pytest.raises(RuntimeError, match="writable snapshot mount"):
+                receiver.CosmosWorker()
+            assert processor.from_pretrained.call_count == int(writable_at == "processor")
+            loader.from_pretrained.assert_not_called()
+            return
         receiver.CosmosWorker()
     snapshot.assert_called_once_with(COSMOS_MODEL_ID, revision=COSMOS_MODEL_SHA, local_files_only=True)
     processor.from_pretrained.assert_called_once_with(str(root), local_files_only=True, trust_remote_code=False)
@@ -171,7 +209,6 @@ def test_unleased_start_never_imports_gpu_or_model_dependencies(bad, monkeypatch
 @pytest.fixture
 def blackwell(monkeypatch):
     import sys
-    from types import SimpleNamespace
 
     gpu = SimpleNamespace(name="NVIDIA Blackwell", uuid="unit")
     cuda = SimpleNamespace(device_count=lambda: 1, get_device_properties=lambda index: gpu)
@@ -243,3 +280,33 @@ def test_preflight_denies_device_errors_and_drift(case, blackwell, capsys):
     with patch.object(receiver, "read_lease", side_effect=[LEASE, second]):
         assert receiver.main() == 1
     assert json.loads(capsys.readouterr().out)["result"] == reason
+
+
+@pytest.mark.parametrize("writable", [None, "directory", "regular", "blob"])
+def test_snapshot_checks_each_mount(tmp_path, monkeypatch, writable):
+    root = tmp_path / COSMOS_MODEL_SHA
+    root.mkdir()
+    direct = root / "config.json"
+    direct.write_bytes(b"{}")
+    blob = tmp_path / "blob"
+    blob.write_bytes(b"weights")
+    (root / "shard").symlink_to(blob)
+    mounts = {root: "directory", direct: "regular", blob: "blob"}
+
+    def statvfs(path):
+        return SimpleNamespace(f_flag=0 if mounts[path.resolve()] == writable else os.ST_RDONLY)
+
+    monkeypatch.setattr(receiver.os, "statvfs", statvfs)
+    files = receiver._inventory(root)
+    if writable is None:
+        receiver._check_inputs(root, files)
+    else:
+        with pytest.raises(RuntimeError, match="writable snapshot mount"):
+            receiver._check_inputs(root, files)
+
+
+@pytest.mark.parametrize("error", [OSError("private path"), NotImplementedError(), AttributeError()])
+def test_snapshot_mount_unknown_fails_closed(tmp_path, error):
+    with patch.object(receiver.os, "statvfs", side_effect=error):
+        with pytest.raises(RuntimeError, match="^snapshot mount unavailable$"):
+            receiver._require_readonly(tmp_path, {})

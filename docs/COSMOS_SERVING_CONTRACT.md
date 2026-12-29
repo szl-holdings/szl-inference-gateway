@@ -42,7 +42,17 @@ Check a cold model load and bounded generation with network access disabled.
 A direct hardware check cannot qualify a serving worker or replace the
 lease and authenticated origin checks. Only one GPU is visible in this replica.
 
-Mount the staged snapshot read-only for the worker. The worker checks the
+Mount the verified model cache read-only inside the isolated worker. Include
+the revision directory and its sibling blob store at their original relative
+paths. A read-only snapshot directory alone can still reference writable
+blobs. File permissions alone are insufficient. Keep the backing storage
+under operator control and prevent writes from other processes.
+
+The worker checks the Linux read-only mount flag on the directory and every
+runtime file, following symlinks. It checks before hashing, before each
+loader, and alongside the runtime identity checks around generation. A
+writable or unreadable mount stops admission. A standalone `verify_snapshot`
+only validates staged bytes and metadata. The worker also checks the
 snapshot directory name and the SHA-256 manifest before loading. It loads
 both the processor and model from that directory and rechecks their paths
 and file metadata around generation. A conflicting revision is rejected

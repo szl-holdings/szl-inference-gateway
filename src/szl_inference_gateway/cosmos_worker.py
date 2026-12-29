@@ -85,10 +85,28 @@ def verify_snapshot(root):
     return files
 
 
+def _require_readonly(root, files):
+    """Check the replica's mount view, including bind mounts and Hub blob targets."""
+    try:
+        # statvfs follows symlinks. A snapshot-only bind may leave blobs writable.
+        for path in (root, *(root / name for name in files)):
+            if not (os.statvfs(path).f_flag & os.ST_RDONLY):
+                raise RuntimeError("writable snapshot mount")
+    except (AttributeError, NotImplementedError, OSError):
+        raise RuntimeError("snapshot mount unavailable") from None
+
+
+def _check_inputs(root, files):
+    if _inventory(root) != files:
+        raise RuntimeError("runtime snapshot changed")
+    _require_readonly(root, files)
+
+
 def _runtime_revision(root, files, model, processor):
     # Newer Transformers no longer retains _commit_hash on the model config.
     # Require the verified local inputs and both loader identities in all versions.
-    if (_inventory(root) != files or model.config.name_or_path != str(root)
+    _check_inputs(root, files)
+    if (model.config.name_or_path != str(root)
             or processor.tokenizer.name_or_path != str(root)):
         raise RuntimeError("runtime snapshot changed")
     declared = getattr(model.config, "_commit_hash", None)
@@ -165,11 +183,14 @@ class CosmosWorker:
         self.root = Path(snapshot_download(
             COSMOS_MODEL_ID, revision=COSMOS_MODEL_SHA, local_files_only=True,
         ))
+        _require_readonly(self.root, _inventory(self.root))
         self.files = verify_snapshot(self.root)
         self._check_lease()
+        _check_inputs(self.root, self.files)
         options = dict(local_files_only=True, trust_remote_code=False)
         self.processor = AutoProcessor.from_pretrained(str(self.root), **options)
         self._check_lease()
+        _check_inputs(self.root, self.files)
         self.model = AutoModelForMultimodalLM.from_pretrained(
             str(self.root), **options, use_safetensors=True, dtype=torch.bfloat16,
             # Keep the verified snapshot self-contained even when Hub kernels are installed.
