@@ -6,6 +6,12 @@
 # this script reads it from CLOUDFLARED_TOKEN. Never commit tokens.
 
 set -u
+# This recipe owns 11435 for llama.cpp. Never compete with split Ollama
+# or start its tunnel in a namespace selected for a catalog deployment.
+if [[ -v ORIGIN_OLLAMA_PROFILE || -v ORIGIN_OLLAMA_CATALOG_FILE ]]; then
+  echo "SPLIT_CATALOG_REQUIRES_SEPARATE_ORIGIN" >&2
+  exit 1
+fi
 export HOME=/root
 export PIP_BREAK_SYSTEM_PACKAGES=1
 export HF_HOME=/workspace/hf

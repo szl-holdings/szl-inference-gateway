@@ -414,6 +414,8 @@ def main() -> None:
     )
     parser.add_argument("--replay-db", default=os.environ.get("ORIGIN_REPLAY_DB"),
                         help="Absolute path to a provisioned single-host payment replay ledger.")
+    parser.add_argument("--require-ready-catalog", action="store_true",
+                        help="Require a complete mixed catalog and durable paid gate before binding.")
     paid = parser.add_mutually_exclusive_group()
     paid.add_argument("--check-paid-config", action="store_true",
                       help="Validate local payment keys and exit before opening a listener.")
@@ -436,6 +438,11 @@ def main() -> None:
         )
     except OriginConfigError as exc:
         raise SystemExit(exc.reason) from exc
+    if args.require_ready_catalog and (
+        not args.require_paid_config or not args.replay_db or catalog is None
+        or catalog.profile != MIXED or (args.listen_host, args.listen_port) != ("127.0.0.1", 11434)
+    ):
+        raise SystemExit("MIXED_ORIGIN_CONFIG_REQUIRED")
     jwks_file = os.environ.get("PAYMENT_CONTEXT_JWKS_FILE", "")
     jwks_sha256 = os.environ.get("PAYMENT_CONTEXT_JWKS_SHA256", "")
     if not jwks_file or not jwks_sha256:
@@ -459,6 +466,12 @@ def main() -> None:
             print(json.dumps({"paid_config": "validated"}))
             return
         status = "ready"
+
+    if args.require_ready_catalog:
+        try:
+            catalog.models()
+        except CatalogError as exc:
+            raise SystemExit(exc.reason) from None
 
     server = OriginServer(
         (args.listen_host, args.listen_port),
