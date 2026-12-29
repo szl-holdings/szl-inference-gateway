@@ -56,3 +56,41 @@ jobs:
           --ref-type "${{ github.ref_type }}"
           --ref-name "${{ github.ref_name }}"
           --outdir dist
+
+  gateway-image:
+    name: Build and exercise private gateway image
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Build pinned runtime without publishing
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          docker build -f recipe/Dockerfile.split --label "org.opencontainers.image.revision=$SOURCE_REVISION" -t split-gateway:ci .
+          docker image inspect --format '{{ .Id }} {{ .Config.User }}' split-gateway:ci
+      - name: Exercise the image with no network or production inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_image() {
+            timeout 30s docker run --rm --read-only --network none --cap-drop ALL \
+              --security-opt no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+              split-gateway:ci "$@"
+          }
+          run_image python3 -IB -c 'import os, jwt, cryptography, szl_inference_gateway.split_pod; assert os.getuid() == os.getgid() == 10001'
+          run_image python3 -B recipe/origin_proxy.py --help >/dev/null
+          result=0
+          observed="$(run_image 2>&1)" || result=$?
+          test "$result" = 1
+          echo "$observed"
+          test "$observed" = OLLAMA_CATALOG_PINS_INVALID
+          result=0
+          run_image python3 -IB -m szl_inference_gateway.split_pod ready || result=$?
+          test "$result" = 1
+          echo "Unconfigured launch and readiness refused"
