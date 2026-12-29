@@ -6,6 +6,12 @@
 # this script reads it from CLOUDFLARED_TOKEN. Never commit tokens.
 
 set -u
+# This recipe owns 11435 for llama.cpp. Never compete with split Ollama
+# or start its tunnel in a namespace selected for a catalog deployment.
+if [[ -v ORIGIN_OLLAMA_PROFILE || -v ORIGIN_OLLAMA_CATALOG_FILE ]]; then
+  echo "SPLIT_CATALOG_REQUIRES_SEPARATE_ORIGIN" >&2
+  exit 1
+fi
 export HOME=/root
 export PIP_BREAK_SYSTEM_PACKAGES=1
 export HF_HOME=/workspace/hf
@@ -25,6 +31,9 @@ if [ ! -s "$PAYMENT_CONTEXT_JWKS_FILE" ] || [ -z "$PAYMENT_CONTEXT_JWKS_SHA256" 
 fi
 export PAYMENT_CONTEXT_JWKS_FILE PAYMENT_CONTEXT_JWKS_SHA256
 ORIGIN_BACKEND_PORT=11435
+
+# Validate the same local admission material before downloads and on every launch.
+python3 recipe/origin_proxy.py --check-paid-config --backend-port "$ORIGIN_BACKEND_PORT" || exit 1
 
 printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /etc/resolv.conf 2>/dev/null || true
 apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq curl >/dev/null 2>&1 || true
@@ -106,7 +115,7 @@ echo $! > /root/llama.pid
 sleep 40
 
 # 6. Signed origin gate. The public tunnel port is never the raw llama port.
-python3 recipe/origin_proxy.py --backend-port "$ORIGIN_BACKEND_PORT" > /tmp/origin_gate.log 2>&1 &
+python3 recipe/origin_proxy.py --require-paid-config --backend-port "$ORIGIN_BACKEND_PORT" > /tmp/origin_gate.log 2>&1 &
 echo $! > /root/origin-gate.pid
 sleep 2
 if ! kill -0 "$(cat /root/origin-gate.pid)" 2>/dev/null; then
@@ -128,7 +137,7 @@ sleep 30
 while true; do
   sleep 30
   up cf.pid || { /root/cloudflared tunnel --no-autoupdate run --token "$CLOUDFLARED_TOKEN" > /tmp/cloudflared.log 2>&1 & echo $! > /root/cf.pid; }
-  up origin-gate.pid || { PAYMENT_CONTEXT_JWKS_FILE="$PAYMENT_CONTEXT_JWKS_FILE" PAYMENT_CONTEXT_JWKS_SHA256="$PAYMENT_CONTEXT_JWKS_SHA256" python3 recipe/origin_proxy.py --backend-port "$ORIGIN_BACKEND_PORT" > /tmp/origin_gate.log 2>&1 & echo $! > /root/origin-gate.pid; }
+  up origin-gate.pid || { PAYMENT_CONTEXT_JWKS_FILE="$PAYMENT_CONTEXT_JWKS_FILE" PAYMENT_CONTEXT_JWKS_SHA256="$PAYMENT_CONTEXT_JWKS_SHA256" python3 recipe/origin_proxy.py --require-paid-config --backend-port "$ORIGIN_BACKEND_PORT" > /tmp/origin_gate.log 2>&1 & echo $! > /root/origin-gate.pid; }
   if ! up llama.pid; then
     kill "$(cat /root/diag.pid 2>/dev/null)" 2>/dev/null; sleep 1
     LSB=$(find /opt/llama -name llama-server -type f | head -1); LDD2=$(dirname "$LSB")

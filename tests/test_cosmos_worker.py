@@ -1,4 +1,5 @@
 """Offline checks for the private receiver. No runtime imports or GPU job."""
+import hashlib
 import json
 from unittest.mock import patch
 
@@ -21,29 +22,61 @@ def test_refuse_bad_lease(change):
         receiver.admit(LEASE | change, "GPU-unit", 200)
 
 
+@pytest.mark.parametrize("now", [99.99, 250, True, float("nan"), float("inf"), None])
+def test_invalid_or_out_of_window_clock(now):
+    with pytest.raises(ValueError, match="invalid lease"):
+        receiver.admit(LEASE, "GPU-unit", now)
+
+
+def test_clock_window_is_half_open():
+    for now in (100, 100.1, 249.999):
+        assert receiver.admit(LEASE, "GPU-unit", now) == "fixture"
+
+
 def test_private_mount_unavailable(tmp_path, monkeypatch):
     monkeypatch.setattr(receiver, "LEASE", tmp_path / "missing")
     with pytest.raises(OSError):
         receiver.read_lease()
 
 
-def test_recheck_lease_and_runtime_revision():
+def test_recheck_lease_and_runtime_revision(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     worker = object.__new__(receiver.CosmosWorker)
     worker.uuid = "GPU-unit"
     worker.lease_id = "fixture"
+    worker.root = tmp_path / COSMOS_MODEL_SHA
+    worker.root.mkdir()
+    config = worker.root / "config.json"
+    config.write_bytes(b"{}")
+    manifest = {"config.json": hashlib.sha256(b"{}").hexdigest()}
+    raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    monkeypatch.setattr(receiver, "SNAPSHOT_DIGEST", hashlib.sha256(raw).hexdigest())
+    worker.files = receiver.verify_snapshot(worker.root)
+    worker.processor = SimpleNamespace(tokenizer=SimpleNamespace(name_or_path=str(worker.root)))
     worker.model = SimpleNamespace(device=SimpleNamespace(type="cuda"), training=False,
-                                   config=SimpleNamespace(_commit_hash=COSMOS_MODEL_SHA))
+                                   config=SimpleNamespace(name_or_path=str(worker.root)))
     with patch.object(receiver.time, "time", return_value=200), \
             patch.object(receiver, "read_lease", return_value=LEASE) as read:
+        worker._check()
+        worker.model.config._commit_hash = COSMOS_MODEL_SHA
         worker._check()
         worker.model.config._commit_hash = "main"
         with pytest.raises(RuntimeError):
             worker._check()
         worker.model.config._commit_hash = COSMOS_MODEL_SHA
+        for obj in (worker.processor.tokenizer, worker.model.config):
+            obj.name_or_path = "other"
+            with pytest.raises(RuntimeError, match="runtime snapshot changed"):
+                worker._check()
+            obj.name_or_path = str(worker.root)
+        config.write_bytes(b"changed")
+        with pytest.raises(RuntimeError, match="runtime snapshot changed"):
+            worker._check()
+        with pytest.raises(RuntimeError, match="snapshot mismatch"):
+            receiver.verify_snapshot(worker.root)
         read.return_value = LEASE | {"lease_id": "new"}
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError, match="lease changed"):
             worker._check()
 
 
@@ -59,3 +92,154 @@ def test_handler_checks_lease_after_generation():
         check.side_effect = [None, RuntimeError("lost lease")]
         with pytest.raises(RuntimeError):
             worker.handle(body)
+
+
+def test_refuse_alias_and_unrecognized_snapshot_files(tmp_path):
+    with pytest.raises(RuntimeError, match="unexpected snapshot"):
+        receiver.verify_snapshot(tmp_path / "main")
+    root = tmp_path / COSMOS_MODEL_SHA
+    root.mkdir()
+    (root / "adapter_config.json").write_bytes(b"{}")
+    with pytest.raises(RuntimeError, match="snapshot mismatch"):
+        receiver.verify_snapshot(root)
+    (root / "extra").mkdir()
+    with pytest.raises(RuntimeError, match="invalid snapshot entry"):
+        receiver.verify_snapshot(root)
+
+
+def test_offline_constructor_disables_external_kernel_resolution(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    root = tmp_path / COSMOS_MODEL_SHA
+    root.mkdir()
+    monkeypatch.setattr(receiver, "SNAPSHOT_DIGEST", hashlib.sha256(b"{}").hexdigest())
+    snapshot = Mock(return_value=str(root))
+    processor = Mock()
+    processor.from_pretrained.return_value.tokenizer.name_or_path = str(root)
+    loader = Mock()
+    model = loader.from_pretrained.return_value.eval.return_value
+    model.config = SimpleNamespace(name_or_path=str(root))
+    model.device.type = "cuda"
+    model.training = False
+    gpu = SimpleNamespace(name="Blackwell", uuid="GPU-unit")
+    cuda = SimpleNamespace(device_count=lambda: 1, get_device_properties=lambda index: gpu)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda, bfloat16="bf16"))
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(snapshot_download=snapshot))
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
+        AutoProcessor=processor, AutoModelForMultimodalLM=loader,
+    ))
+    with patch.object(receiver.time, "time", return_value=200), \
+            patch.object(receiver, "read_lease", return_value=LEASE) as read:
+        read.return_value = LEASE | {"busy": True}
+        with pytest.raises(ValueError, match="invalid lease"):
+            receiver.CosmosWorker()
+        snapshot.assert_not_called()
+        loader.from_pretrained.assert_not_called()
+        read.return_value = LEASE
+        receiver.CosmosWorker()
+    snapshot.assert_called_once_with(COSMOS_MODEL_ID, revision=COSMOS_MODEL_SHA, local_files_only=True)
+    processor.from_pretrained.assert_called_once_with(str(root), local_files_only=True, trust_remote_code=False)
+    loader.from_pretrained.assert_called_once_with(
+        str(root), local_files_only=True, trust_remote_code=False, use_safetensors=True,
+        dtype="bf16", use_kernels=False, device_map={"": 0},
+    )
+
+
+@pytest.mark.parametrize("bad", [None, {}, LEASE | {"busy": True},
+                                 LEASE | {"expires_at": 200}, LEASE | {"gpu_uuid": ""}])
+def test_unleased_start_never_imports_gpu_or_model_dependencies(bad, monkeypatch):
+    import builtins
+
+    original = builtins.__import__
+
+    def guard(name, *args, **kwargs):
+        if name in {"torch", "transformers", "huggingface_hub"}:
+            pytest.fail(f"imported {name} before lease admission")
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guard)
+    with patch.object(receiver.time, "time", return_value=200), \
+            patch.object(receiver, "read_lease", return_value=bad) as read:
+        if bad is None:
+            read.side_effect = FileNotFoundError("private mount")
+        with pytest.raises((FileNotFoundError, ValueError)):
+            receiver.CosmosWorker()
+
+
+@pytest.fixture
+def blackwell(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    gpu = SimpleNamespace(name="NVIDIA Blackwell", uuid="unit")
+    cuda = SimpleNamespace(device_count=lambda: 1, get_device_properties=lambda index: gpu)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
+    monkeypatch.setattr(receiver.time, "time", lambda: 200)
+    return gpu
+
+
+@pytest.mark.parametrize("change", [{"lease_id": "other"}, {"busy": True},
+                                    {"gpu_uuid": "GPU-other"}, {"expires_at": 200}])
+def test_discovery_rechecks_reservation_before_model_import(blackwell, change, monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "transformers", None)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", None)
+    with patch.object(receiver, "read_lease", side_effect=[LEASE, LEASE | change]) as read:
+        with pytest.raises((ValueError, RuntimeError)):
+            receiver.CosmosWorker()
+        assert read.call_count == 2
+
+
+def test_device_evidence_is_independent_of_scheduler(blackwell):
+    blackwell.uuid = "GPU-different"
+    with patch.object(receiver, "read_lease", return_value=LEASE):
+        with pytest.raises(ValueError, match="invalid lease"):
+            receiver.startup_device()
+
+
+def test_preflight_accepts_same_lease_renewal_without_serving(blackwell, capsys):
+    renewed = LEASE | {"issued_at": 190, "expires_at": 490}
+    with patch.object(receiver, "read_lease", side_effect=[LEASE, renewed]):
+        assert receiver.main() == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "schema": "szl.cosmos.device-check/v1", "result": "LEASE_AND_DEVICE_MATCH",
+        "serving_verified": False, "execution_authority": False,
+    }
+
+
+@pytest.mark.parametrize("error,reason", [
+    (FileNotFoundError("private"), "LEASE_MISSING"),
+    (PermissionError("private"), "LEASE_UNTRUSTED"),
+    (ValueError("private"), "LEASE_INVALID"),
+    (OSError("private"), "LEASE_UNAVAILABLE"),
+])
+def test_preflight_does_not_echo_lease_or_exception(error, reason, capsys):
+    with patch.object(receiver, "read_lease", side_effect=error):
+        assert receiver.main() == 1
+    out = capsys.readouterr()
+    assert not out.err
+    assert json.loads(out.out) == {
+        "schema": "szl.cosmos.device-check/v1", "result": reason,
+        "serving_verified": False, "execution_authority": False,
+    }
+
+
+@pytest.mark.parametrize("case", ["unavailable", "changed", "other", "expired"])
+def test_preflight_denies_device_errors_and_drift(case, blackwell, capsys):
+    second, reason = LEASE, "LEASE_INVALID"
+    if case == "unavailable":
+        blackwell.uuid = None
+        reason = "DEVICE_UNAVAILABLE"
+    elif case == "changed":
+        second = LEASE | {"lease_id": "reassigned"}
+        reason = "LEASE_CHANGED"
+    elif case == "other":
+        blackwell.uuid = "other"
+    else:
+        second = LEASE | {"expires_at": 200}
+    with patch.object(receiver, "read_lease", side_effect=[LEASE, second]):
+        assert receiver.main() == 1
+    assert json.loads(capsys.readouterr().out)["result"] == reason

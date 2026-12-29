@@ -7,23 +7,19 @@ tags:
   - family-model-factory-serving-routing
 ---
 
-# SZL-NEMO
+# szl-nemo
 
-> Canonical GitHub source: [`szl-holdings/szl-nemo`](https://github.com/szl-holdings/szl-nemo). `SZL Nemo` is **software**: a deterministic doctrine checker and structured
+Software for checking whether a recipe follows project rules. This project provides a deterministic conformance check and has no model weights.
 
-**Family.** model-factory-serving-routing · **Evidence.** LIVE_GITHUB_DRYRUN_2026-12-25 · **Registry.** ACTIVE_KEEP_NO_ARCHIVE (live signals: PyPI-owned and/or open items and/or push 2d ago; open items 0)
+[Project source](https://github.com/szl-holdings/szl-nemo) · [Repository license](https://github.com/szl-holdings/szl-nemo#license) · [Inference gateway](https://github.com/szl-holdings/szl-inference-gateway)
 
-Source of record: [szl-holdings/szl-nemo](https://github.com/szl-holdings/szl-nemo) · family canonical: [szl-holdings/szl-inference-gateway](https://github.com/szl-holdings/szl-inference-gateway)
+## Evidence
 
-## Honesty
+| Item | Observation |
+| --- | --- |
+| Repository visibility | Public on 2026-12-29 |
+| Repository license | Apache-2.0 |
+| Runtime verification | Unavailable from repository metadata |
+| Energy measurement | Unavailable without a signed meter record |
 
-| Claim | Label |
-|---|---|
-| This card's numbers | REPO |
-| Energy / joules | UNAVAILABLE unless a signed meter says MEASURED |
-| Consolidation | ACTIVE_KEEP_NO_ARCHIVE — archive NOT APPLICABLE to a live member |
-| Λ uniqueness | Conjecture 1 OPEN — not a theorem |
-
-Doctrine v11 LOCKED · 749 declarations · 14 axioms · 163 sorries.
-
-Apache-2.0. Copyright 2026 SZL Holdings ·
+This directory card describes the source project. Check the project’s own license and release records before using a particular artifact.

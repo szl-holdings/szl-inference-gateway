@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,6 +17,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from szl_inference_gateway.ollama_catalog import MAX_ACTIVE_CATALOG_OPERATIONS, check_backend_health  # noqa: E402
 from szl_inference_gateway.origin_allowlist import (  # noqa: E402
     OriginConfigError,
     PinnedOrigin,
@@ -23,11 +25,22 @@ from szl_inference_gateway.origin_allowlist import (  # noqa: E402
     load_pinned_origin,
 )
 from szl_inference_gateway.ollama_catalog import CLOUD, LOCAL, MIXED, PROFILES, CatalogError, OllamaCatalog  # noqa: E402
-from szl_inference_gateway.origin_gate import ReplayCache, authorize_payment_context  # noqa: E402
-
+from szl_inference_gateway.origin_gate import (  # noqa: E402
+    ReplayCache,
+    authorize_payment_context,
+    load_origin_gate_secret,
+)
+from szl_inference_gateway.payment_context_shadow import (  # noqa: E402
+    MAX_JWKS_BYTES,
+    EvidenceHold,
+    _pinned_keys,
+)
+from szl_inference_gateway.replay_store import SQLiteReplayCache  # noqa: E402
 from szl_inference_gateway.cosmos_wire import checked_response, parse_request  # noqa: E402
 
 MESSAGE_LIMIT = 1_048_576
+BODY_READ_BUDGET_SECONDS = 5.0
+BODY_READ_CHUNK = 65_536
 
 
 def _json(status: int, body: dict) -> tuple[int, bytes, str]:
@@ -44,6 +57,8 @@ class OriginHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         if status == 503:
             self.send_header("Retry-After", "1")
         self.end_headers()
@@ -123,9 +138,46 @@ class OriginHandler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    def _default_readyz(self) -> None:
+        """Default single-backend readiness: probe only the pinned loopback /health.
+
+        Reports backend reachability and never claims execution qualification.
+        """
+        pin = self.server.pin
+        ready = False
+        reason = "BACKEND_UNAVAILABLE"
+        if pin != LOCAL:
+            reason = "ORIGIN_NOT_ALLOWLISTED"
+        elif not self.server.health_slots.acquire(blocking=False):
+            reason = "BACKEND_PROBE_BUSY"
+        else:
+            try:
+                check_backend_health(pin)
+                ready = True
+            except CatalogError as exc:
+                if exc.reason == "BACKEND_NOT_READY":
+                    reason = exc.reason
+                elif exc.reason == "OLLAMA_CATALOG_DEADLINE":
+                    reason = "BACKEND_PROBE_DEADLINE"
+            finally:
+                self.server.health_slots.release()
+        body = {
+            "status": "ok" if ready else "not_ready",
+            "scope": "backend_health_only",
+            "backend_ready": ready,
+            "execution_qualified": False,
+        }
+        if not ready:
+            body["admission"] = {"state": "HOLD", "reason": reason}
+        self._send(*_json(200 if ready else 503, body))
+
     def do_GET(self) -> None:
-        if self.server.ollama_catalog is not None and self.path == "/livez":
+        if self.path == "/livez":
+            # Process-only in every mode; performs no backend or daemon lookup.
             self._send(*_json(200, {"status": "ok", "scope": "process_only"}))
+            return
+        if self.server.ollama_catalog is None and self.path == "/readyz":
+            self._default_readyz()
             return
         if self.server.ollama_catalog is not None and self.path in ("/health", "/v1/models", "/readyz"):
             try:
@@ -161,25 +213,76 @@ class OriginHandler(BaseHTTPRequestHandler):
             return
         self._deny("ROUTE_NOT_EXPOSED", 404)
 
+    def _reject_unread_body(self, reason: str, status: int) -> None:
+        # A rejected or partly consumed request must never be followed by
+        # another request on the same HTTP/1.1 stream.
+        self.close_connection = True
+        self._deny(reason, status)
+
+    def _read_post_body(self) -> bytes | None:
+        if self.headers.get_all("Transfer-Encoding"):
+            self._reject_unread_body("REQUEST_BODY_AMBIGUOUS", 400)
+            return None
+        lengths = self.headers.get_all("Content-Length") or []
+        if len(lengths) != 1:
+            self._reject_unread_body("REQUEST_LENGTH_INVALID", 400)
+            return None
+        literal = lengths[0].strip(" \t")
+        if not literal or len(literal) > 16 or not literal.isascii() or not literal.isdigit():
+            self._reject_unread_body("REQUEST_LENGTH_INVALID", 400)
+            return None
+        length = int(literal)
+        if length > MESSAGE_LIMIT:
+            self._reject_unread_body("REQUEST_BODY_TOO_LARGE", 413)
+            return None
+        if length == 0:
+            return b""
+
+        # read1 consumes buffered bytes or performs at most one underlying
+        # read; a per-call socket timeout alone is not a total-body deadline.
+        deadline = time.monotonic() + BODY_READ_BUDGET_SECONDS
+        chunks = bytearray()
+        prior_timeout = self.connection.gettimeout()
+        reason = None
+        try:
+            while len(chunks) < length:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    reason = ("REQUEST_BODY_DEADLINE", 408)
+                    break
+                self.connection.settimeout(remaining)
+                part = self.rfile.read1(min(BODY_READ_CHUNK, length - len(chunks)))
+                if not part:
+                    reason = ("REQUEST_BODY_TRUNCATED", 400)
+                    break
+                chunks.extend(part)
+                if time.monotonic() >= deadline:
+                    reason = ("REQUEST_BODY_DEADLINE", 408)
+                    break
+        except TimeoutError:
+            reason = ("REQUEST_BODY_DEADLINE", 408)
+        except OSError:
+            reason = ("REQUEST_BODY_TRUNCATED", 400)
+        finally:
+            try:
+                self.connection.settimeout(prior_timeout)
+            except OSError:
+                reason = ("REQUEST_BODY_TRUNCATED", 400)
+        if reason is not None:
+            self._reject_unread_body(*reason)
+            return None
+        return bytes(chunks)
+
     def do_POST(self) -> None:
         if self.path == "/v1/chat/completions":
             safe_path = "/v1/chat/completions"
         elif self.path == "/v1/cosmos/generate":
             safe_path = "/v1/cosmos/generate"
         else:
-            self._deny("ROUTE_NOT_EXPOSED", 404)
+            self._reject_unread_body("ROUTE_NOT_EXPOSED", 404)
             return
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            self._deny("REQUEST_LENGTH_INVALID", 400)
-            return
-        if length < 0 or length > MESSAGE_LIMIT:
-            self._deny("REQUEST_BODY_TOO_LARGE", 413)
-            return
-        body = self.rfile.read(length)
-        if len(body) != length:
-            self._deny("REQUEST_BODY_TRUNCATED", 400)
+        body = self._read_post_body()
+        if body is None:
             return
         gate = authorize_payment_context(
             self.headers,
@@ -189,6 +292,8 @@ class OriginHandler(BaseHTTPRequestHandler):
             jwks_bytes=self.server.jwks_bytes,
             expected_jwks_sha256=self.server.jwks_sha256,
             replay_cache=self.server.replay_cache,
+            body=body,
+            origin_gate_secret=load_origin_gate_secret(),
         )
         if gate["inference_forward_authorized"] is not True:
             self._deny(gate["reason"] or "PAYMENT_CONTEXT_DENIED")
@@ -205,7 +310,34 @@ class OriginHandler(BaseHTTPRequestHandler):
             except ValueError:
                 self._deny("COSMOS_INPUT_INVALID", 400)
                 return
+        self._shadow_observe(body)
         self._backend("POST", safe_path, body)
+
+    def _shadow_observe(self, body: bytes) -> None:
+        # Observer-only prefix-locality record. Disabled unless a local
+        # observation file is configured; its result is never read by
+        # authorization, routing, backend choice, or the single forward, and
+        # any failure is swallowed so proxy behaviour is unchanged.
+        path = os.environ.get("ORIGIN_PREFIX_LOCALITY_SHADOW_FILE")
+        if not path:
+            return
+        try:
+            from szl_inference_gateway.prefix_locality import shadow_observe
+
+            # Non-blocking open plus a regular-file check: a FIFO or device
+            # must never stall the request before the forward.
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                import stat
+
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return
+                observation = json.loads(os.read(fd, MESSAGE_LIMIT + 1))
+            finally:
+                os.close(fd)
+            shadow_observe(observation, getattr(self.server, "prefix_locality_sink", None))
+        except Exception:
+            pass
 
     def log_message(self, *_args) -> None:
         if os.environ.get("ORIGIN_GATE_VERBOSE") == "1":
@@ -225,7 +357,7 @@ def _checked_text_port(backend_port: int, cosmos_port: int | None, listen_port: 
 class OriginServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, handler, *, backend_port: int, jwks_bytes: bytes, jwks_sha256: str, cosmos_backend_port: int | None = None, ollama_catalog: OllamaCatalog | None = None):
+    def __init__(self, address, handler, *, backend_port: int, jwks_bytes: bytes, jwks_sha256: str, cosmos_backend_port: int | None = None, ollama_catalog: OllamaCatalog | None = None, replay_db: str | None = None):
         pin = load_pinned_origin(
             _checked_text_port(backend_port, cosmos_backend_port, address[1]),
             env_port=None,
@@ -235,7 +367,9 @@ class OriginServer(ThreadingHTTPServer):
             if (pin != LOCAL or address[1] in (LOCAL.port, CLOUD.port)
                     or cosmos_backend_port in (LOCAL.port, CLOUD.port)):
                 raise OriginConfigError("OLLAMA_CATALOG_PORT_CONFLICT")
+        self.health_slots = threading.BoundedSemaphore(MAX_ACTIVE_CATALOG_OPERATIONS)
         self.ollama_catalog = ollama_catalog
+        self.replay_cache = ReplayCache() if replay_db is None else SQLiteReplayCache(replay_db)
         super().__init__(address, handler)
         self.pin = pin
         self.backend_port = pin.port
@@ -245,7 +379,22 @@ class OriginServer(ThreadingHTTPServer):
         )
         self.jwks_bytes = jwks_bytes
         self.jwks_sha256 = jwks_sha256
-        self.replay_cache = ReplayCache()
+
+
+def validate_paid_config(jwks: bytes, digest: str) -> None:
+    """Validate local admission inputs without a listener, request or token."""
+    if load_origin_gate_secret() is None:
+        raise EvidenceHold("ORIGIN_GATE_KEY_UNAVAILABLE")
+
+    keys = _pinned_keys(jwks, digest)
+    try:
+        from jwt import PyJWK
+
+        for key in keys.values():
+            PyJWK.from_dict(key)
+    except Exception:
+        # Verifier import and conversion failures must not disclose key material.
+        raise EvidenceHold("JWT_VERIFIER_UNAVAILABLE") from None
 
 
 def main() -> None:
@@ -263,6 +412,15 @@ def main() -> None:
         "--ollama-profile", choices=PROFILES, default=os.environ.get("ORIGIN_OLLAMA_PROFILE"),
         help="Explicit catalog policy; omitted selects the existing mixed profile with a catalog file.",
     )
+    parser.add_argument("--replay-db", default=os.environ.get("ORIGIN_REPLAY_DB"),
+                        help="Absolute path to a provisioned single-host payment replay ledger.")
+    parser.add_argument("--require-ready-catalog", action="store_true",
+                        help="Require a complete mixed catalog and durable paid gate before binding.")
+    paid = parser.add_mutually_exclusive_group()
+    paid.add_argument("--check-paid-config", action="store_true",
+                      help="Validate local payment keys and exit before opening a listener.")
+    paid.add_argument("--require-paid-config", action="store_true",
+                      help="Require local payment keys to validate before listening.")
     args = parser.parse_args()
     try:
         if args.ollama_profile is not None and args.ollama_catalog is None:
@@ -280,24 +438,52 @@ def main() -> None:
         )
     except OriginConfigError as exc:
         raise SystemExit(exc.reason) from exc
+    if args.require_ready_catalog and (
+        not args.require_paid_config or not args.replay_db or catalog is None
+        or catalog.profile != MIXED or (args.listen_host, args.listen_port) != ("127.0.0.1", 11434)
+    ):
+        raise SystemExit("MIXED_ORIGIN_CONFIG_REQUIRED")
     jwks_file = os.environ.get("PAYMENT_CONTEXT_JWKS_FILE", "")
     jwks_sha256 = os.environ.get("PAYMENT_CONTEXT_JWKS_SHA256", "")
     if not jwks_file or not jwks_sha256:
         raise SystemExit("PAYMENT_CONTEXT_GATE_CONFIG_REQUIRED")
     try:
-        jwks = Path(jwks_file).read_bytes()
+        with Path(jwks_file).open("rb") as stream:
+            jwks = stream.read(MAX_JWKS_BYTES + 1)
     except OSError as exc:
         raise SystemExit("PAYMENT_CONTEXT_JWKS_UNAVAILABLE") from exc
+
+    try:
+        validate_paid_config(jwks, jwks_sha256)
+    except EvidenceHold as exc:
+        if args.check_paid_config or args.require_paid_config:
+            raise SystemExit(str(exc)) from None
+        # A partially usable key set must never enable paid requests in metadata mode.
+        jwks = b""
+        status = "metadata_only"
+    else:
+        if args.check_paid_config:
+            print(json.dumps({"paid_config": "validated"}))
+            return
+        status = "ready"
+
+    if args.require_ready_catalog:
+        try:
+            catalog.models()
+        except CatalogError as exc:
+            raise SystemExit(exc.reason) from None
+
     server = OriginServer(
         (args.listen_host, args.listen_port),
         OriginHandler,
         backend_port=pin.port,
         cosmos_backend_port=args.cosmos_backend_port,
+        replay_db=args.replay_db,
         ollama_catalog=catalog,
         jwks_bytes=jwks,
         jwks_sha256=jwks_sha256,
     )
-    print(json.dumps({"origin_gate": "ready", "listen_port": args.listen_port, "backend_port": pin.port}), flush=True)
+    print(json.dumps({"origin_gate": status, "listen_port": args.listen_port, "backend_port": pin.port}), flush=True)
     server.serve_forever()
 
 

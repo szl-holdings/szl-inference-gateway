@@ -10,6 +10,7 @@ import pytest
 
 from szl_inference_gateway import ollama_catalog as catalog
 from szl_inference_gateway.origin_allowlist import OriginConfigError
+from origin_binding_helper import sign_binding
 from test_origin_proxy_ssrf import _Backend, _ReuseServer, _ask, _payment, origin_proxy
 
 
@@ -159,7 +160,9 @@ def test_paid_route_uses_only_declared_backend(name):
         assert call("GET", "/api/tags")[0] == 404
         status, raw = call("GET", "/v1/models")
         assert status == 200 and {m["id"]: m["digest"] for m in json.loads(raw)["data"]} == pins()
-        credentials = {"Payment-Context": token, "Content-Type": "application/json"}
+        credentials = sign_binding(
+            {"Payment-Context": token, "Content-Type": "application/json"}, path=path, body=body
+        )
         assert call("POST", path, body=body, headers=credentials)[0] == 200
         assert call("POST", path, body=body, headers=credentials)[0] == 403
         for pin, backend in servers.items():

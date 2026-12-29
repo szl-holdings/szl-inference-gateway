@@ -1,6 +1,6 @@
 # SZL Inference Gateway
 
-Source and public posture checks for the **x402-metered inference gateway** on SaladCloud GPUs. The boot recipe now places a fail-closed signed PAYMENT-CONTEXT origin gate in front of llama-server. Per-request admission is granted only after Ed25519 JWT, exact-route, timing, amount, pinned-JWKS and replay checks pass. Live deployment evidence remains separate from this source contract.
+Source and public posture checks for the **x402-metered inference gateway**, deployed on **forever-home** (local RTX PRO 6000 Blackwell), reached over Tailscale. The boot recipe now places a fail-closed signed PAYMENT-CONTEXT origin gate in front of llama-server. Per-request admission is granted only after Ed25519 JWT, exact-route, timing, amount, pinned-JWKS and replay checks pass. Live deployment evidence remains separate from this source contract.
 
 ## Historical public reachability observation (2026-11-15; not current release admission)
 
@@ -23,7 +23,7 @@ Cloudflare zone (a-11-oy.com)
    |- x402 monetization worker (zone-wide; payment challenge on POST routes)
    |- Cloudflare Tunnel (cloudflared; tunnel token at runtime, never committed)
           v
-SaladCloud GPU container (RTX 4090-class)
+forever-home GPU host (local RTX PRO 6000 Blackwell, over Tailscale)
    |- origin proxy (:11434; signed PAYMENT-CONTEXT gate)
    |- llama-server (:11435 loopback only; PrismML-Eng fork, CUDA 12.8)
    |     model: Ternary-Bonsai-2-27B-PQ2_0 (7,206,168,928 bytes, from the Hugging Face Hub)
@@ -37,8 +37,8 @@ Mainline llama.cpp (b12359 at the time of the cutover) cannot load the `PQ2_0` q
 
 ## Deploy
 
-1. Create a SaladCloud container: GPU class >= RTX 4090, instance storage >= 12 GB. Instance storage persists across config-roll restarts, so the 7.2 GB model downloads once.
-2. Set runtime secrets `CLOUDFLARED_TOKEN`, `PAYMENT_CONTEXT_JWKS_FILE` and `PAYMENT_CONTEXT_JWKS_SHA256`. The JWKS file must be injected by the platform and its digest must be independently recorded. **Never commit tokens, keys or JWKS bytes**.
+1. Use the forever-home host (local RTX PRO 6000 Blackwell), reached over Tailscale. Keep the 7.2 GB model file on local disk so it is downloaded once and reused across restarts.
+2. Install the `origin-shadow` dependencies and supply `CLOUDFLARED_TOKEN`, `PAYMENT_CONTEXT_JWKS_FILE`, `PAYMENT_CONTEXT_JWKS_SHA256` and `ORIGIN_GATE_HMAC_SECRET` through the runtime secret manager. The last value must match the deployed guard and contain at least 32 UTF-8 bytes. The JWKS file must be injected by the platform and its digest must be independently recorded. **Never commit tokens, keys or JWKS bytes**.
 3. Container command: `bash -lc recipe/entrypoint.sh`.
 
 The recipe's boot order is the load-bearing part: **model first, server second.** Nothing serves until the full model file is on disk and verified (resume + retry; exact size and pinned sha256 at a pinned Hub revision; HTTP errors never written into the file), the server binary comes from the pinned fork release, all CUDA shared objects are copied onto the loader path next to the binary, and a 30 s supervision loop restarts whatever dies. If the inference server cannot come up, a diagnostic JSON server parks on the port so health probes get an honest diagnosis instead of a dead port.
@@ -48,8 +48,15 @@ The recipe's boot order is the load-bearing part: **model first, server second.*
 `recipe/origin_proxy.py` owns the tunnel port and forwards only the exact paid
 chat route after `src/szl_inference_gateway/origin_gate.py` authorizes the
 `PAYMENT-CONTEXT` header. The raw llama backend binds to loopback `:11435`.
-Missing or invalid runtime JWKS configuration stops boot before the model is
-served. See `docs/PAYMENT_CONTEXT_GATE.md` for the operator contract.
+With those bindings in place, run
+`python3 recipe/origin_proxy.py --backend-port 11435 --check-paid-config`
+to verify the local secret, JWKS pin and verifier without opening a listener.
+The boot recipe performs this check before downloads and uses
+`--require-paid-config` on each proxy start. Standalone diagnostics can
+still serve metadata when local validation fails and report `metadata_only`.
+A local check cannot establish agreement with the live Worker or payment
+settlement. See [the rollout order](docs/ORIGIN_BODY_SHA256_BINDING.md)
+and [the payment gate](docs/PAYMENT_CONTEXT_GATE.md).
 ## Cloudflare + x402 monetization
 
 The monetization worker is zone-wide: it follows any origin behind the zone automatically, so cutover to this origin was a single DNS record change (CNAME to the tunnel) and **rollback is the same single DNS PATCH back**. Pricing lives in the worker (USDC on Base, $0.02 per request). See the [Cloudflare monetization gateway docs](https://developers.cloudflare.com/monetization-gateway/) and the [x402 specification](https://github.com/x402-foundation/x402).

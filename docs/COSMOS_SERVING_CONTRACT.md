@@ -35,7 +35,25 @@ Never publish the receiver or Ray dashboard. Without isolation the receiver
 must stay stopped because only the origin verifies payment.
 
 Prestage the exact model and processor in the trusted Hub cache. Loading is
-offline, without remote code. Only one GPU is visible in this replica.
+offline, without remote code. The model loader sets `use_kernels=False` so that
+Transformers uses its built-in implementations. A local model snapshot alone
+does not supply optional Hub kernels such as `kernels-community/rotary`.
+Check a cold model load and bounded generation with network access disabled.
+A direct hardware check cannot qualify a serving worker or replace the
+lease and authenticated origin checks. Only one GPU is visible in this replica.
+
+Mount the staged snapshot read-only for the worker. The worker checks the
+snapshot directory name and the SHA-256 manifest before loading. It loads
+both the processor and model from that directory and rechecks their paths
+and file metadata around generation. A conflicting revision is rejected
+even when the files match. The cache must remain under operator control.
+
+To reproduce the digest from an independently verified copy of the pinned
+snapshot, hash every top-level runtime file with SHA-256. Omit only
+`.gitattributes` and `README.md`. Encode the filename to lowercase hex digest
+mapping as UTF-8 JSON using sorted keys, ASCII escaping and no whitespace
+or trailing newline. SHA-256 of those bytes must equal `SNAPSHOT_DIGEST`.
+Never refresh this value from an unverified serving cache.
 The scheduler supplies a root-owned read-only /run/szl/cosmos/lease.json in a
 trusted directory. The five profile fields are supplemented with a lease_id
 and integer issued_at and expires_at UTC seconds. Renew within 300 seconds
@@ -46,3 +64,18 @@ rejects substitutions, animation and oversized decoded images.
 A missing lease or runtime is a deployment hold. Offline contract tests do
 not authorize traffic. Real GPU inference and an authenticated generation
 receipt remain required.
+
+## Private device preflight
+
+Inside the assigned replica, run `python -m szl_inference_gateway.cosmos_worker`
+before starting Ray Serve. The command reads the fixed scheduler mount, checks
+the reservation and discovers the single visible Blackwell device only if
+the first record is usable. It compares the device UUID with both scheduler
+reads. Renewal may extend the same reservation while its original record
+remains current. An expired record, reassignment or missing runtime stops
+startup. The receiver repeats the check independently.
+
+Exit 0 means `LEASE_AND_DEVICE_MATCH` at the time of the check. Exit 1
+indicates a hold. The JSON contains neither identifier. The command does
+not load weights, start a listener, issue a lease or verify real generation.
+Keep the serving and payment checks above in place.

@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 import jwt
+from origin_binding_helper import sign_binding
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -413,11 +414,11 @@ def test_payment_context_still_gates_paid_route(proxy_pair) -> None:
         "POST",
         "/v1/chat/completions",
         body=b'{"model":"x"}',
-        headers={
+        headers=sign_binding({
             "Content-Type": "application/json",
             "Payment-Context": token,
             "Connection": "close",
-        },
+        }, path="/v1/chat/completions", body=b'{"model":"x"}'),
     )
     assert status == 200
     assert backend.seen == [

@@ -27,8 +27,7 @@ profile to its separately approved, nonzero Ollama manifest SHA-256
 destinations. The process reads the file at startup. A profile option
 without a pin file is invalid. Mount the file read-only and provision private
 loopback backends outside this proxy. No catalog file and no profile option
-continues to use the existing single llama.cpp backend; the Salad boot
-recipe remains unchanged.
+continues to use the existing single llama.cpp backend; the legacy recipe runs only in single-backend mode. It refuses either catalog environment variable before starting setup.
 
 `GET /v1/models` returns all exact IDs of the selected profile with their
 modification timestamps and manifest digests only when every required tag
@@ -82,3 +81,164 @@ digest. Restart the proxy in staging, check `/health` and `/v1/models`, and
 repeat the signed chat test for the new ID before deployment. The old pin
 file fails startup. An absent or mismatched tag blocks catalog readiness
 and requests for that model. The proxy never substitutes Ultra.
+
+## Offline mixed-profile checks
+
+Run `python -m szl_inference_gateway.mixed_evidence` in an installed checkout.
+None of the commands connect to an origin or authorize a payment. Use a new
+private directory per observation. Keep the independently approved pins,
+the original plan and the client's records under operator control.
+
+### Compare public client compatibility first
+
+Save the public OpenAI model-list JSON as `public.json`. Run this command
+before considering any traffic change.
+
+```sh
+python -m szl_inference_gateway.mixed_evidence compare --catalog public.json
+```
+
+The comparison uses exact IDs. It reports how many IDs a replacement would
+retire and which required IDs are missing. A nonzero retirement count needs
+a client migration or continued service for those IDs. It is unsafe to
+replace an unrelated model behind an existing name. Exit 0 here only means
+the two sets of names match. Digests and execution are checked separately.
+
+### Preserve existing clients when adding one Unity cloud route
+
+For an existing Unity catalog, use the offline comparison below before a
+candidate can replace any live route. Save the original and proposed OpenAI
+model lists independently. This narrow check accepts the Unity list format
+with id, object, owned_by and optional engine. It rejects duplicate IDs,
+unknown fields, changes to the owner or engine of an existing model, missing
+models and unplanned additions. Kimi Pro and Nemotron 3.5 Super must have
+their exact cloud IDs and cloud ownership. A local Nano alias cannot stand in
+for Super.
+
+```sh
+python -m szl_inference_gateway.unity_compat --before original.json --candidate proposed.json
+```
+
+Catalog-only comparison always exits 2. For a separately authorized client
+test, select the exact Super ID and ask for a unique single-use ASCII string
+of 16 to 256 characters without spaces. Save that expected JSON string
+independently as challenge.json. Save the original parsed response as
+`{"status":200,"body":{...}}` in reply.json. Omit all headers and credentials.
+The command never sends a request or makes a payment.
+
+```sh
+python -m szl_inference_gateway.unity_compat --before original.json --candidate proposed.json \
+  --reply reply.json --challenge challenge.json
+```
+
+Only a compatible catalog and a consistent completed reply can exit 0.
+The check also compares the engine reported in the Unity response with
+the requested Super route. This is a consistency check of operator inputs.
+It cannot authenticate the origin, verify the weights, establish payment,
+prove GPU placement or authorize publication. Keep the signed origin checks
+and release gates in place.
+
+### Check responses from an approved independent client
+
+1. Capture a fresh successful `GET /v1/models` body from the private mixed
+   candidate in `before.json`. With the approved eight-key pin file, issue
+   one plan immediately before the test. Use an unused path and retain the
+   unmodified output separately from the client's evidence.
+2. Each entry in `plan.json` under `challenges` maps one exact request model
+   to the expected text. The authorized client must make an independent,
+   non-streaming chat request for each exact model, asking it to return only
+   that text. Do not route to a fallback. Keep only the HTTP status and
+   original parsed JSON body per model in the private `replies.json` object.
+   The format is `{"<exact model ID>":{"status":200,"body":{...}}, ...}`.
+   Preserve response fields and reject duplicate JSON keys at capture.
+   Never include request headers or credentials. This step requires its own
+   authorization. Issuing a plan cannot spend funds.
+3. Capture a second successful list from the same origin as `after.json`
+   after all responses. Check within 30 minutes of issue.
+
+```sh
+umask 077
+python -m szl_inference_gateway.mixed_evidence issue --pins pins.json --before before.json > plan.json
+# Only proceed after exit 0 and independent capture of the eight replies and final list.
+python -m szl_inference_gateway.mixed_evidence check --pins pins.json --plan plan.json --after after.json --replies replies.json
+```
+
+Exit 2 means a mismatch or unusable input. Exit 0 on `check` requires stable
+digests and creation times, eight unique challenges, eight HTTP 200 responses,
+and one completed assistant choice with the exact content per model. Only
+the two cloud reply labels can drop `:cloud`. An exact echo can fail for a
+healthy model. Preserve failures for review and never edit the response.
+
+The files are unsigned. Consistency cannot establish capture provenance,
+provider identity, hardware placement, source revision, settlement, or
+production authorization. The same plan can be checked again within the
+window. A fresh run needs a fresh plan. Independently retain the protected
+client's request and settlement receipts and verify the deployment before
+cutover. Neither a consistent synthetic fixture nor a private provider call
+establishes paid-route operation.
+
+## Private split deployment
+
+The single-backend recipe starts Bonsai on 11435. Do not run it in an
+Ollama deployment. The private Pod below gives the six local models and
+two cloud tags their own Ollama daemons, sharing only the Pod network.
+The host listeners remain untouched. The paid gate listens on 127.0.0.1
+port 11434 inside the Pod. There is no host port, Service, tunnel or public
+route. Render on the release control plane with an installed checkout.
+
+```sh
+python3 -m szl_inference_gateway.split_pod render \
+  --ollama-image "$APPROVED_OLLAMA_IMAGE" \
+  --gateway-image "$APPROVED_GATEWAY_IMAGE" > mixed-origin.json
+```
+
+Use immutable repository/image@sha256 references for both images. A digest
+alone cannot establish approval. Validate image provenance and use an Ollama
+release supporting [local-only mode](https://docs.ollama.com/faq). The
+gateway image needs the current package installed with origin-shadow
+dependencies, Python 3.12 or newer and the checkout as its working directory.
+It must include the recipe directory, including entrypoint.sh for the origin
+port check. All containers run as UID and GID 10001. Run the following only
+against the selected private release namespace with capacity assigned.
+
+```sh
+kubectl --context "$RELEASE_CONTEXT" --namespace "$STAGING_NAMESPACE" create \
+  --dry-run=server -f mixed-origin.json
+```
+
+### Required inputs
+
+- Reserve one NVIDIA GPU on the approved node pool. Ensure the provider
+  supports the [shared Pod network](https://kubernetes.io/docs/concepts/workloads/pods/)
+  and GPU resource limits. No model loads or downloads are performed by the
+  renderer. It does not reserve a GPU.
+- Provision separate private claims named local-ollama and cloud-ollama.
+  Each mounts at /home/ollama/.ollama. The first holds all six approved
+  local manifests and blobs. The second holds the two cloud tags and the
+  service identity approved for that provider. Both must be usable by the
+  non-root account. The first daemon disables cloud operation. Keep the
+  second daemon isolated from the local weights.
+- Use the ConfigMap approved-eight with catalog.json from an independent
+  manifest approval. Supply secret paid-jwks with keys.json, and secret
+  paid-origin with PAYMENT_CONTEXT_JWKS_SHA256 and ORIGIN_GATE_HMAC_SECRET.
+  Provision these through the release environment. Only the gateway receives
+  those references. Keep private inputs out of rendered files.
+- Provision an exclusive origin-replay claim. Its root must be private
+  (0700, owner UID 10001). Initialize a new ledger once using
+  `python3 -m szl_inference_gateway.replay_store --initialize /ledger/paid.sqlite`
+  as that user with the claim mounted. Preserve the ledger on restarts.
+  Use one gate and one writer. SQLite cannot coordinate independent copies.
+
+After the release owner admits the inputs and the server dry run succeeds,
+create the named private Pod through the deployment controller. The strict
+launcher checks the payment material and both pinned catalogs before binding.
+A slow daemon may cause a gateway restart during initial provisioning. The
+exec readiness probe checks the loopback catalog every ten seconds, rejects
+a missing or changed backend and never qualifies execution or payment.
+Investigate any persistent restart. Never resolve it by disabling admission.
+
+Use the independent client and the offline checks above against this private
+candidate before attaching an ingress. A passing readiness probe alone
+cannot authorize public traffic. Keep the original route and replay history
+available until client migration and the Hatun handoff are independently
+confirmed.
