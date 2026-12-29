@@ -104,6 +104,40 @@ a client migration or continued service for those IDs. It is unsafe to
 replace an unrelated model behind an existing name. Exit 0 here only means
 the two sets of names match. Digests and execution are checked separately.
 
+### Preserve existing clients when adding one Unity cloud route
+
+For an existing Unity catalog, use the offline comparison below before a
+candidate can replace any live route. Save the original and proposed OpenAI
+model lists independently. This narrow check accepts the Unity list format
+with id, object, owned_by and optional engine. It rejects duplicate IDs,
+unknown fields, changes to the owner or engine of an existing model, missing
+models and unplanned additions. Kimi Pro and Nemotron 3.5 Super must have
+their exact cloud IDs and cloud ownership. A local Nano alias cannot stand in
+for Super.
+
+```sh
+python -m szl_inference_gateway.unity_compat --before original.json --candidate proposed.json
+```
+
+Catalog-only comparison always exits 2. For a separately authorized client
+test, select the exact Super ID and ask for a unique single-use ASCII string
+of 16 to 256 characters without spaces. Save that expected JSON string
+independently as challenge.json. Save the original parsed response as
+`{"status":200,"body":{...}}` in reply.json. Omit all headers and credentials.
+The command never sends a request or makes a payment.
+
+```sh
+python -m szl_inference_gateway.unity_compat --before original.json --candidate proposed.json \
+  --reply reply.json --challenge challenge.json
+```
+
+Only a compatible catalog and a consistent completed reply can exit 0.
+The check also compares the engine reported in the Unity response with
+the requested Super route. This is a consistency check of operator inputs.
+It cannot authenticate the origin, verify the weights, establish payment,
+prove GPU placement or authorize publication. Keep the signed origin checks
+and release gates in place.
+
 ### Check responses from an approved independent client
 
 1. Capture a fresh successful `GET /v1/models` body from the private mixed
