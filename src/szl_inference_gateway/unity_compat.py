@@ -41,6 +41,20 @@ def _name(value):
             and value.isprintable() and " " not in value)
 
 
+def _identity(row):
+    owned_by = row["owned_by"]
+    engine = row.get("engine")
+    route = row.get("route")
+    noca_upstream_model = row.get("noca_upstream_model")
+
+    if (route is None) != (noca_upstream_model is None):
+        raise ValueError("route and noca_upstream_model must occur as a pair")
+    if route is not None and (engine is None or owned_by != "szl-blackwell-gpu"):
+        raise ValueError("route metadata requires engine and szl-blackwell-gpu ownership")
+
+    return owned_by, engine, route, noca_upstream_model
+
+
 def _catalog(doc):
     if (not isinstance(doc, dict) or set(doc) != {"object", "data"}
             or doc["object"] != "list" or not isinstance(doc["data"], list)
@@ -50,15 +64,17 @@ def _catalog(doc):
     for entry in doc["data"]:
         if (not isinstance(entry, dict) or entry.get("object") != "model"
                 or not {"id", "owned_by"} <= entry.keys()
-                or entry.keys() - {"id", "object", "owned_by", "engine"}
+                or entry.keys() - {"id", "object", "owned_by", "engine", "route", "noca_upstream_model"}
                 or not all(_name(v) for v in entry.values()) or entry["id"] in rows):
             raise ValueError("row")
-        rows[entry["id"]] = (entry["owned_by"], entry.get("engine"))
+        rows[entry["id"]] = _identity(entry)
     return rows
 
 
 def _cloud(rows, key):
-    return rows.get(key) in ((CLOUD, None), (CLOUD, key), (CLOUD, key.removesuffix(":cloud")))
+    row = rows.get(key)
+    return (row is not None and row[0] == CLOUD
+            and row[1] in (None, key, key.removesuffix(":cloud")))
 
 
 def compare(before, candidate):
