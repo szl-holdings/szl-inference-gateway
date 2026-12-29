@@ -116,8 +116,10 @@ def test_recipe_checks_before_downloads_and_enforces_each_launch(config, port, r
     else:
         config["COSMOS_BACKEND_PORT"] = port
     config.update(PATH=os.environ["PATH"], CLOUDFLARED_TOKEN="synthetic")
+    # A failed last command also exits nonzero without the recipe's exit guard.
+    # Simulate continuing into setup with a harmless successful command instead.
     result = subprocess.run(
-        ["bash", "-c", before_setup], cwd=ROOT, env=config, capture_output=True, text=True, timeout=10,
+        ["bash", "-c", before_setup + "\ntrue\n"], cwd=ROOT, env=config, capture_output=True, text=True, timeout=10,
     )
     assert result.returncode != 0
     assert result.stderr.strip() == reason
