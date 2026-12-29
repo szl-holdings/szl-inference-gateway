@@ -272,7 +272,8 @@ def application(args):
     if args:
         raise ValueError("runtime overrides unsupported")
     return serve.deployment(
-        num_replicas=1, max_ongoing_requests=1, ray_actor_options={"num_gpus": 1}
+        num_replicas=1, max_ongoing_requests=1, max_queued_requests=1,
+        ray_actor_options={"num_gpus": 1},
     )(CosmosWorker).bind()
 
 

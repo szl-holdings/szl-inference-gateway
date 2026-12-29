@@ -111,32 +111,39 @@ class OriginHandler(BaseHTTPRequestHandler):
                 location = response.getheader("Location") or ""
                 assess_redirect(location, pin=pin)
                 response.read(MESSAGE_LIMIT + 1)
-                self._deny("BACKEND_REDIRECT_REJECTED", 502)
-                return
-            payload = response.read(MESSAGE_LIMIT + 1)
-            if len(payload) > MESSAGE_LIMIT:
-                self._deny("BACKEND_RESPONSE_TOO_LARGE", 502)
-                return
-            if safe_path == "/generate":
-                if response.status != 200:
-                    self._deny("COSMOS_BACKEND_UNAVAILABLE", 503)
-                    return
-                try:
-                    media = response.headers.get_all("Content-Type", [])
-                    if len(media) != 1 or media[0].split(";", 1)[0].strip().lower() != "application/json":
-                        raise ValueError("invalid media")
-                    payload = checked_response(payload)
-                except ValueError:
-                    self._deny("COSMOS_RESPONSE_UNVERIFIED", 502)
-                    return
-                content_type = "application/json"
+                payload = None
             else:
-                content_type = response.getheader("Content-Type", "application/json")
-            self._send(response.status, payload, content_type)
+                payload = response.read(MESSAGE_LIMIT + 1)
         except (OSError, http.client.HTTPException):
             self._deny("BACKEND_UNAVAILABLE", 503)
+            return
         finally:
             conn.close()
+
+        # The upstream exchange is complete. A client write failure must never
+        # generate a second HTTP response or be classified as a backend error.
+        if payload is None:
+            self._deny("BACKEND_REDIRECT_REJECTED", 502)
+            return
+        if len(payload) > MESSAGE_LIMIT:
+            self._deny("BACKEND_RESPONSE_TOO_LARGE", 502)
+            return
+        if safe_path == "/generate":
+            if response.status != 200:
+                self._deny("COSMOS_BACKEND_UNAVAILABLE", 503)
+                return
+            try:
+                media = response.headers.get_all("Content-Type", [])
+                if len(media) != 1 or media[0].split(";", 1)[0].strip().lower() != "application/json":
+                    raise ValueError("invalid media")
+                payload = checked_response(payload)
+            except ValueError:
+                self._deny("COSMOS_RESPONSE_UNVERIFIED", 502)
+                return
+            content_type = "application/json"
+        else:
+            content_type = response.getheader("Content-Type", "application/json")
+        self._send(response.status, payload, content_type)
 
     def _default_readyz(self) -> None:
         """Default single-backend readiness: probe only the pinned loopback /health.
@@ -284,6 +291,20 @@ class OriginHandler(BaseHTTPRequestHandler):
         body = self._read_post_body()
         if body is None:
             return
+        if safe_path == "/v1/cosmos/generate":
+            # One private replica. Reject overload before consuming a signed
+            # context. Only the normal paid path can authorize a forward.
+            if not self.server.cosmos_slot.acquire(blocking=False):
+                self._deny("COSMOS_ORIGIN_BUSY", 503)
+                return
+            try:
+                self._paid_post(safe_path, body)
+            finally:
+                self.server.cosmos_slot.release()
+            return
+        self._paid_post(safe_path, body)
+
+    def _paid_post(self, safe_path: str, body: bytes) -> None:
         gate = authorize_payment_context(
             self.headers,
             method="POST",
@@ -386,6 +407,7 @@ class OriginServer(ThreadingHTTPServer):
         )
         _validate_ports(pin, address[1], cosmos_backend_port, ollama_catalog)
         self.health_slots = threading.BoundedSemaphore(MAX_ACTIVE_CATALOG_OPERATIONS)
+        self.cosmos_slot = threading.BoundedSemaphore(1)
         self.ollama_catalog = ollama_catalog
         self.replay_cache = ReplayCache() if replay_db is None else SQLiteReplayCache(replay_db)
         super().__init__(address, handler)
