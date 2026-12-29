@@ -344,14 +344,35 @@ class OriginHandler(BaseHTTPRequestHandler):
             super().log_message(*_args)
 
 
-def _checked_text_port(backend_port: int, cosmos_port: int | None, listen_port: int) -> int:
-    """Reject collisions before validating the text port against the deployment recipe."""
+def _validate_ports(pin: PinnedOrigin, listen_port: int, cosmos_port: int | None,
+                    catalog: OllamaCatalog | None) -> None:
+    """Validate the same resolved ports before setup and before binding."""
+    if type(listen_port) is not int or not 0 <= listen_port <= 65535:
+        raise OriginConfigError("ORIGIN_LISTEN_PORT_INVALID")
     if cosmos_port is not None and (
         type(cosmos_port) is not int or not 1024 <= cosmos_port <= 65535
-        or cosmos_port in (listen_port, backend_port)
+        or cosmos_port in (listen_port, pin.port)
     ):
         raise OriginConfigError("COSMOS_BACKEND_PORT_INVALID")
-    return backend_port
+    if catalog is not None and (
+        pin != LOCAL or listen_port in (LOCAL.port, CLOUD.port)
+        or cosmos_port in (LOCAL.port, CLOUD.port)
+    ):
+        raise OriginConfigError("OLLAMA_CATALOG_PORT_CONFLICT")
+    if listen_port == pin.port:
+        raise OriginConfigError("ORIGIN_LISTEN_PORT_CONFLICT")
+
+
+def _port_value(explicit: int | None, name: str, default: int | None, reason: str) -> int | None:
+    if explicit is not None:
+        return explicit
+    raw = os.environ.get(name)
+    if raw is None or (not raw and default is None):
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        raise OriginConfigError(reason) from None
 
 
 class OriginServer(ThreadingHTTPServer):
@@ -359,14 +380,11 @@ class OriginServer(ThreadingHTTPServer):
 
     def __init__(self, address, handler, *, backend_port: int, jwks_bytes: bytes, jwks_sha256: str, cosmos_backend_port: int | None = None, ollama_catalog: OllamaCatalog | None = None, replay_db: str | None = None):
         pin = load_pinned_origin(
-            _checked_text_port(backend_port, cosmos_backend_port, address[1]),
+            backend_port,
             env_port=None,
             entrypoint=Path(__file__).resolve().parent / "entrypoint.sh",
         )
-        if ollama_catalog is not None:
-            if (pin != LOCAL or address[1] in (LOCAL.port, CLOUD.port)
-                    or cosmos_backend_port in (LOCAL.port, CLOUD.port)):
-                raise OriginConfigError("OLLAMA_CATALOG_PORT_CONFLICT")
+        _validate_ports(pin, address[1], cosmos_backend_port, ollama_catalog)
         self.health_slots = threading.BoundedSemaphore(MAX_ACTIVE_CATALOG_OPERATIONS)
         self.ollama_catalog = ollama_catalog
         self.replay_cache = ReplayCache() if replay_db is None else SQLiteReplayCache(replay_db)
@@ -400,13 +418,9 @@ def validate_paid_config(jwks: bytes, digest: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--listen-host", default=os.environ.get("ORIGIN_GATE_HOST", "127.0.0.1"))
-    parser.add_argument("--listen-port", type=int, default=int(os.environ.get("ORIGIN_GATE_PORT", "11434")))
+    parser.add_argument("--listen-port", type=int)
     parser.add_argument("--backend-port", type=int, default=None)
-    parser.add_argument(
-        "--cosmos-backend-port",
-        type=int,
-        default=int(os.environ["COSMOS_BACKEND_PORT"]) if os.environ.get("COSMOS_BACKEND_PORT") else None,
-    )
+    parser.add_argument("--cosmos-backend-port", type=int)
     parser.add_argument("--ollama-catalog", default=os.environ.get("ORIGIN_OLLAMA_CATALOG_FILE"))
     parser.add_argument(
         "--ollama-profile", choices=PROFILES, default=os.environ.get("ORIGIN_OLLAMA_PROFILE"),
@@ -423,6 +437,12 @@ def main() -> None:
                       help="Require local payment keys to validate before listening.")
     args = parser.parse_args()
     try:
+        args.listen_port = _port_value(
+            args.listen_port, "ORIGIN_GATE_PORT", 11434, "ORIGIN_LISTEN_PORT_INVALID"
+        )
+        args.cosmos_backend_port = _port_value(
+            args.cosmos_backend_port, "COSMOS_BACKEND_PORT", None, "COSMOS_BACKEND_PORT_INVALID"
+        )
         if args.ollama_profile is not None and args.ollama_catalog is None:
             raise OriginConfigError("OLLAMA_CATALOG_PROFILE_REQUIRES_PINS")
         catalog = (
@@ -436,8 +456,9 @@ def main() -> None:
             env_port=os.environ.get("ORIGIN_BACKEND_PORT"),
             entrypoint=Path(__file__).resolve().parent / "entrypoint.sh",
         )
+        _validate_ports(pin, args.listen_port, args.cosmos_backend_port, catalog)
     except OriginConfigError as exc:
-        raise SystemExit(exc.reason) from exc
+        raise SystemExit(exc.reason) from None
     if args.require_ready_catalog and (
         not args.require_paid_config or not args.replay_db or catalog is None
         or catalog.profile != MIXED or (args.listen_host, args.listen_port) != ("127.0.0.1", 11434)

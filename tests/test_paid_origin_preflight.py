@@ -12,7 +12,7 @@ import pytest
 
 from origin_binding_helper import SECRET
 from test_origin_gate import _evidence
-from test_catalog_deadline_profile import origin_proxy
+from test_catalog_deadline_profile import origin_proxy, pins
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -114,3 +114,59 @@ def test_recipe_checks_before_downloads_and_enforces_each_launch(config):
     )
     assert result.returncode != 0
     assert result.stderr.strip() == "ORIGIN_GATE_KEY_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("option", STRICT_OPTIONS)
+@pytest.mark.parametrize("port", ["11434", "11435", "1023", "65536", "not-a-port"])
+def test_cosmos_port_refused_before_setup_or_bind(config, option, port, capsys):
+    config["COSMOS_BACKEND_PORT"] = port
+    with pytest.raises(SystemExit, match="^COSMOS_BACKEND_PORT_INVALID$"):
+        start(config, option)
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("option", STRICT_OPTIONS)
+@pytest.mark.parametrize("port,reason", [
+    ("11435", "ORIGIN_LISTEN_PORT_CONFLICT"),
+    ("-1", "ORIGIN_LISTEN_PORT_INVALID"),
+    ("65536", "ORIGIN_LISTEN_PORT_INVALID"),
+    ("not-a-port", "ORIGIN_LISTEN_PORT_INVALID"),
+])
+def test_listener_preflight_matches_server(config, option, port, reason):
+    config["ORIGIN_GATE_PORT"] = port
+    with pytest.raises(SystemExit, match=f"^{reason}$"):
+        start(config, option)
+
+
+@pytest.mark.parametrize("option", STRICT_OPTIONS)
+@pytest.mark.parametrize("flag", ["--listen-port", "--cosmos-backend-port"])
+def test_catalog_cloud_port_is_reserved(config, tmp_path, option, flag):
+    path = tmp_path / "pins.json"
+    path.write_text(json.dumps(pins()))
+    with pytest.raises(SystemExit, match="^OLLAMA_CATALOG_PORT_CONFLICT$"):
+        start(config, option, "--ollama-catalog", str(path), flag, "11436")
+
+
+@pytest.mark.parametrize("port", ["1024", "11436", "65535"])
+def test_cosmos_explicit_ports_and_text_only_compatibility(config, port, capsys):
+    # A standalone text origin has no second Ollama listener.
+    config.update(ORIGIN_GATE_PORT="unused", COSMOS_BACKEND_PORT="unused")
+    flags = ("--listen-port", "11434", "--cosmos-backend-port", port)
+    start(config, "--check-paid-config", *flags).assert_not_called()
+    assert json.loads(capsys.readouterr().out) == {"paid_config": "validated"}
+    server = start(config, "--require-paid-config", *flags)
+    assert server.call_args.args[0] == ("127.0.0.1", 11434)
+    assert server.call_args.kwargs["cosmos_backend_port"] == int(port)
+
+
+@pytest.mark.parametrize("listener", [11435, -1, 65536])
+def test_direct_server_rechecks_listener_before_binding(listener):
+    with (
+        patch.object(origin_proxy.ThreadingHTTPServer, "__init__") as bind,
+        pytest.raises(origin_proxy.OriginConfigError, match="^ORIGIN_LISTEN_PORT_"),
+    ):
+        origin_proxy.OriginServer(
+            ("127.0.0.1", listener), origin_proxy.OriginHandler, backend_port=11435,
+            jwks_bytes=b"", jwks_sha256="",
+        )
+    bind.assert_not_called()

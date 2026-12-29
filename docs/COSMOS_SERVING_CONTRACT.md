@@ -6,6 +6,15 @@ The request is forwarded to a separately pinned loopback Ray Serve port from `CO
 
 The served model must be `SZLHOLDINGS/cosmos3-nano-vlm-forge-run2@63ca28e1c5a82a14a0213d650ae723039e435eab`. A model listing, Space HTTP status, or shared GPU free memory does not qualify the service. A dedicated lease receipt and an authenticated bounded generation receipt are required before production promotion.
 
+Run `recipe/origin_proxy.py --check-paid-config` with the same backend, listener,
+catalog and Cosmos settings used at launch. This local check validates the
+configured port layout and payment keys without opening a listener. The
+optional Cosmos port must be in 1024–65535 and distinct from the listener
+and text backend. An Ollama catalog also reserves ports 11435 and 11436.
+An explicit listener or Cosmos port takes precedence over its environment
+default. This check cannot verify port availability, lease ownership or
+successful inference.
+
 ## Bounded generation
 
 After payment authorization the origin requires application/json containing only
