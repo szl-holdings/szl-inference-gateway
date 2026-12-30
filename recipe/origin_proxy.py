@@ -19,10 +19,12 @@ if str(SRC) not in sys.path:
 
 from szl_inference_gateway.ollama_catalog import MAX_ACTIVE_CATALOG_OPERATIONS, check_backend_health  # noqa: E402
 from szl_inference_gateway.origin_allowlist import (  # noqa: E402
+    FOREVER_HOME,
+    FOREVER_HOME_MODEL,
     OriginConfigError,
     PinnedOrigin,
     assess_redirect,
-    load_pinned_origin,
+    resolve_pinned_origin,
 )
 from szl_inference_gateway.ollama_catalog import CLOUD, LOCAL, MIXED, PROFILES, CatalogError, OllamaCatalog  # noqa: E402
 from szl_inference_gateway.origin_gate import (  # noqa: E402
@@ -46,6 +48,18 @@ BODY_READ_CHUNK = 65_536
 def _json(status: int, body: dict) -> tuple[int, bytes, str]:
     payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
     return status, payload, "application/json"
+
+
+def _profile_models(raw: bytes) -> bytes:
+    """Publish only the pinned model ID. Refuse any other backend catalog.
+
+    The llama-server reply also carries file, architecture and runtime details.
+    """
+    rows = json.loads(raw)["data"]
+    if not isinstance(rows, list) or [row["id"] for row in rows] != [FOREVER_HOME_MODEL]:
+        raise ValueError("model mismatch")
+    listed = {"object": "list", "data": [{"id": FOREVER_HOME_MODEL, "object": "model"}]}
+    return json.dumps(listed, separators=(",", ":")).encode("utf-8")
 
 
 class OriginHandler(BaseHTTPRequestHandler):
@@ -98,7 +112,9 @@ class OriginHandler(BaseHTTPRequestHandler):
         if pin.scheme != "http" or pin.host != "127.0.0.1" or type(pin.port) is not int:
             self._deny("ORIGIN_NOT_ALLOWLISTED", 502)
             return
-        timeout = 180 if self.server.ollama_catalog is not None and safe_path == "/v1/chat/completions" else 10
+        profiled = pin == FOREVER_HOME
+        long_chat = self.server.ollama_catalog is not None or profiled
+        timeout = 180 if long_chat and safe_path == "/v1/chat/completions" else 10
         conn = http.client.HTTPConnection("127.0.0.1", pin.port, timeout=timeout)
         try:
             headers = {"Connection": "close"}
@@ -141,6 +157,16 @@ class OriginHandler(BaseHTTPRequestHandler):
                 self._deny("COSMOS_RESPONSE_UNVERIFIED", 502)
                 return
             content_type = "application/json"
+        elif profiled and safe_path == "/v1/models":
+            if response.status != 200:
+                self._deny("BACKEND_UNAVAILABLE", 503)
+                return
+            try:
+                payload = _profile_models(payload)
+            except (ValueError, KeyError, TypeError, RecursionError):
+                self._deny("BACKEND_MODEL_MISMATCH", 503)
+                return
+            content_type = "application/json"
         else:
             content_type = response.getheader("Content-Type", "application/json")
         self._send(response.status, payload, content_type)
@@ -153,7 +179,7 @@ class OriginHandler(BaseHTTPRequestHandler):
         pin = self.server.pin
         ready = False
         reason = "BACKEND_UNAVAILABLE"
-        if pin != LOCAL:
+        if pin not in (LOCAL, FOREVER_HOME):
             reason = "ORIGIN_NOT_ALLOWLISTED"
         elif not self.server.health_slots.acquire(blocking=False):
             reason = "BACKEND_PROBE_BUSY"
@@ -399,12 +425,15 @@ def _port_value(explicit: int | None, name: str, default: int | None, reason: st
 class OriginServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, handler, *, backend_port: int, jwks_bytes: bytes, jwks_sha256: str, cosmos_backend_port: int | None = None, ollama_catalog: OllamaCatalog | None = None, replay_db: str | None = None):
-        pin = load_pinned_origin(
+    def __init__(self, address, handler, *, backend_port: int, jwks_bytes: bytes, jwks_sha256: str, cosmos_backend_port: int | None = None, ollama_catalog: OllamaCatalog | None = None, replay_db: str | None = None, profile: str | None = None):
+        pin = resolve_pinned_origin(
+            profile,
             backend_port,
             env_port=None,
             entrypoint=Path(__file__).resolve().parent / "entrypoint.sh",
         )
+        if profile is not None and (cosmos_backend_port is not None or ollama_catalog is not None):
+            raise OriginConfigError("ORIGIN_PROFILE_CONFLICT")
         _validate_ports(pin, address[1], cosmos_backend_port, ollama_catalog)
         self.health_slots = threading.BoundedSemaphore(MAX_ACTIVE_CATALOG_OPERATIONS)
         self.cosmos_slot = threading.BoundedSemaphore(1)
@@ -442,6 +471,8 @@ def main() -> None:
     parser.add_argument("--listen-host", default=os.environ.get("ORIGIN_GATE_HOST", "127.0.0.1"))
     parser.add_argument("--listen-port", type=int)
     parser.add_argument("--backend-port", type=int, default=None)
+    parser.add_argument("--profile", default=os.environ.get("ORIGIN_PROFILE"),
+                        help="Named single-backend deployment; omitted keeps the recipe backend.")
     parser.add_argument("--cosmos-backend-port", type=int)
     parser.add_argument("--ollama-catalog", default=os.environ.get("ORIGIN_OLLAMA_CATALOG_FILE"))
     parser.add_argument(
@@ -473,7 +504,10 @@ def main() -> None:
             )
             if args.ollama_catalog is not None else None
         )
-        pin = load_pinned_origin(
+        if args.profile is not None and (args.cosmos_backend_port is not None or catalog is not None):
+            raise OriginConfigError("ORIGIN_PROFILE_CONFLICT")
+        pin = resolve_pinned_origin(
+            args.profile,
             args.backend_port,
             env_port=os.environ.get("ORIGIN_BACKEND_PORT"),
             entrypoint=Path(__file__).resolve().parent / "entrypoint.sh",
@@ -523,6 +557,7 @@ def main() -> None:
         cosmos_backend_port=args.cosmos_backend_port,
         replay_db=args.replay_db,
         ollama_catalog=catalog,
+        profile=args.profile,
         jwks_bytes=jwks,
         jwks_sha256=jwks_sha256,
     )

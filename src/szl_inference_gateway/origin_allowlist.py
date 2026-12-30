@@ -63,6 +63,13 @@ class PinnedOrigin:
         return urlunparse((self.scheme, f"{self.host}:{self.port}", "", "", "", ""))
 
 
+# Named deployment profile. The address is a constant: a profile selects it,
+# and a configured port may only confirm it.
+FOREVER_HOME_PROFILE = "forever-home"
+FOREVER_HOME = PinnedOrigin(scheme="http", host="127.0.0.1", port=28300)
+FOREVER_HOME_MODEL = "qwen4-35b-a3b-q4-test"
+
+
 def default_entrypoint_path() -> Path:
     return Path(__file__).resolve().parents[2] / "recipe" / "entrypoint.sh"
 
@@ -84,6 +91,24 @@ def load_pinned_origin(
     if chosen != pin.port:
         raise OriginConfigError("ORIGIN_BACKEND_PORT_NOT_ALLOWED")
     return pin
+
+
+def resolve_pinned_origin(
+    profile: str | None,
+    backend_port: int | None = None,
+    *,
+    env_port: str | None = None,
+    entrypoint: Path | None = None,
+) -> PinnedOrigin:
+    """Return the recipe origin, or the constant origin of one named profile."""
+    if profile is None:
+        return load_pinned_origin(backend_port, env_port=env_port, entrypoint=entrypoint)
+    if profile != FOREVER_HOME_PROFILE:
+        raise OriginConfigError("ORIGIN_PROFILE_INVALID")
+    if backend_port is not None or env_port:
+        if _explicit_port(backend_port, env_port) != FOREVER_HOME.port:
+            raise OriginConfigError("ORIGIN_BACKEND_PORT_NOT_ALLOWED")
+    return FOREVER_HOME
 
 
 def vetted_literal_path(method: str, raw_target: str) -> str | None:
