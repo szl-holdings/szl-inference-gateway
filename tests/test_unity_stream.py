@@ -185,6 +185,19 @@ def test_bad_kimi_event(index, bad):
     assert not check_pair({**pair(), KIMI: capture(rows)}, CHALLENGES)
 
 
+@pytest.mark.parametrize("key", ["fallback_model", "fallback_engine", "route", "noca_upstream_model"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_reject_conflicting_route_metadata(key, stream):
+    replies = pair()
+    if stream:
+        rows = frames(KIMI, CHALLENGES[KIMI])
+        rows[-1]["szl"][key] = "other"
+        replies[KIMI] = capture(rows)
+    else:
+        replies[KIMI]["body"]["szl"][key] = "other"
+    assert not check_pair(replies, CHALLENGES)
+
+
 def test_cli_pair(tmp_path, capsys):
     def put(name, doc):
         path = tmp_path / name
@@ -198,8 +211,7 @@ def test_cli_pair(tmp_path, capsys):
         doc = json.loads(raw)
         assert doc["result"] == result
         assert not any(doc[k] for k in ("production_authorized", "payment_verified", "placement_verified"))
-        if result != "INVALID_EVIDENCE":
-            assert doc["scope"] == "unity_pair"
+        assert doc["scope"] == "unity_pair"
 
     rows = [{"object": "model", "owned_by": CLOUD, "id": key} for key in CHALLENGES]
     args = ["--before", put("old", {"object": "list", "data": rows[:1]}),

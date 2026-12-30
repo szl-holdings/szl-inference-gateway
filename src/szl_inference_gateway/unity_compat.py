@@ -256,7 +256,8 @@ def main(argv=None):
     mode.add_argument("--pair", help="Independent Kimi and Super captures keyed by exact cloud ID")
     parser.add_argument("--challenge", help="Expected JSON string or, for --pair, map by cloud ID")
     args = parser.parse_args(argv)
-    result = {"scope": "unity_catalog", "production_authorized": False,
+    scope = "unity_pair" if args.pair is not None else "unity_catalog"
+    result = {"scope": scope, "production_authorized": False,
               "payment_verified": False, "placement_verified": False}
     try:
         if (args.reply is None and args.stream is None and args.pair is None) != (args.challenge is None):
@@ -273,7 +274,6 @@ def main(argv=None):
             result["scope"] = "unity_stream"
             reply = check_stream(_load(args.stream), _load(args.challenge))
         if args.pair is not None:
-            result["scope"] = "unity_pair"
             reply = check_pair(_load(args.pair), _load(args.challenge))
         result.update(counts, reply_matches=reply)
         if not counts["compatible"]:
