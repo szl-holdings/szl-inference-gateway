@@ -1,7 +1,7 @@
 """Offline compatibility checks for adding Nemotron Super to a live registry.
 
 Compare two independent catalog captures. Require an exact cloud engine in the
-candidate's non-streaming Unity response. Never dispatch a prompt or authorize
+candidate's regular or streaming Unity response. Never dispatch a prompt or authorize
 traffic. Only aggregate counts and fixed result codes cross the CLI boundary.
 """
 
@@ -119,17 +119,97 @@ def check_reply(body, expected):
             and message.get("content") == expected)
 
 
+def _same_super_engine(labels):
+    """Use one provider spelling for the entire response, including the usage event."""
+    if not isinstance(labels, list) or not labels:
+        return False
+    first = labels[0]
+    if not isinstance(first, str) or first not in (SUPER, SUPER.removesuffix(":cloud")):
+        return False
+    return all(isinstance(label, str) and label == first for label in labels)
+
+
+def _usage_ok(usage):
+    fields = {"prompt_tokens", "completion_tokens", "total_tokens"}
+    return (isinstance(usage, dict) and set(usage) == fields
+            and all(type(v) is int and v >= 0 for v in usage.values())
+            and usage["prompt_tokens"] + usage["completion_tokens"] == usage["total_tokens"])
+
+
+def check_stream(capture, expected):
+    """Check Unity's single-line SSE format. A partial stream is never a completion."""
+    if (not isinstance(capture, dict) or set(capture) != {"status", "content_type", "body"}
+            or type(capture["status"]) is not int or capture["status"] != 200
+            or capture["content_type"] not in ("text/event-stream", "text/event-stream; charset=utf-8")
+            or not _name(expected) or len(expected) < 16 or not isinstance(capture["body"], str)):
+        return False
+    raw = capture["body"].replace("\r\n", "\n")
+    if len(raw) > LIMIT or "\r" in raw or not raw.endswith("data: [DONE]\n\n"):
+        return False
+    frames = raw.removesuffix("data: [DONE]\n\n").split("\n\n")
+    if frames[-1] or not 5 <= len(frames) <= 260:
+        return False
+    labels, pieces = [], []
+    request_id = None
+    for index, frame in enumerate(frames[:-1]):
+        if not frame.startswith("data: ") or "\n" in frame:
+            return False
+        try:
+            row = json.loads(frame[6:], object_pairs_hook=_unique, parse_constant=_invalid)
+        except (ValueError, RecursionError):
+            return False
+        if (not isinstance(row, dict) or row.get("model") != SUPER
+                or row.get("object") != "chat.completion.chunk"
+                or type(row.get("created")) is not int or row["created"] < 0
+                or not _name(row.get("id")) or not _clean(row.get("szl"))
+                or not isinstance(row.get("choices"), list)):
+            return False
+        if request_id is None:
+            request_id = row["id"]
+        if row["id"] != request_id:
+            return False
+        labels.append(row["szl"].get("engine"))
+        keys = {"id", "object", "created", "model", "choices", "szl"}
+        if index == len(frames) - 2:
+            if set(row) != keys | {"usage"} or row["choices"] or not _usage_ok(row["usage"]):
+                return False
+            continue
+        if set(row) != keys or len(row["choices"]) != 1:
+            return False
+        choice = row["choices"][0]
+        if (not isinstance(choice, dict) or set(choice) != {"index", "delta", "finish_reason"}
+                or type(choice["index"]) is not int or choice["index"] != 0):
+            return False
+        delta, finish = choice["delta"], choice["finish_reason"]
+        if index == len(frames) - 3:
+            if finish != "stop" or delta != {}:
+                return False
+        elif finish is not None:
+            return False
+        elif index == 0:
+            if delta != {"role": "assistant"}:
+                return False
+        elif (isinstance(delta, dict) and set(delta) == {"content"}
+              and isinstance(delta["content"], str) and delta["content"]):
+            pieces.append(delta["content"])
+        else:
+            return False
+    return _same_super_engine(labels) and "".join(pieces) == expected
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--before", required=True)
     parser.add_argument("--candidate", required=True)
-    parser.add_argument("--reply", help="Independent status and Unity response body")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reply", help="Independent status and Unity response body")
+    mode.add_argument("--stream", help="Unity SSE capture with status, content_type and raw body")
     parser.add_argument("--challenge", help="File containing the expected single-use JSON string")
     args = parser.parse_args(argv)
     result = {"scope": "unity_catalog", "production_authorized": False,
               "payment_verified": False, "placement_verified": False}
     try:
-        if (args.reply is None) != (args.challenge is None):
+        if (args.reply is None and args.stream is None) != (args.challenge is None):
             raise ValueError("incomplete reply check")
         counts = compare(_load(args.before), _load(args.candidate))
         reply = None
@@ -139,6 +219,9 @@ def main(argv=None):
                 raise ValueError("invalid capture")
             reply = (type(capture["status"]) is int and capture["status"] == 200
                      and check_reply(capture["body"], challenge))
+        if args.stream is not None:
+            result["scope"] = "unity_stream"
+            reply = check_stream(_load(args.stream), _load(args.challenge))
         result.update(counts, reply_matches=reply)
         if not counts["compatible"]:
             result["result"] = "CATALOG_MISMATCH"
