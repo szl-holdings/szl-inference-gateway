@@ -109,7 +109,8 @@ def _route(row, model):
 
 def _route_fields(obj, model, engine):
     return (obj.get("engine", engine) == engine and obj.get("model", model) == model
-            and obj.get("owned_by", CLOUD) == CLOUD and obj.get("fallback", False) is False
+            and obj.get("owned_by", CLOUD) == CLOUD
+            and obj.get("fallback", False) is False and obj.get("fallback_used", False) is False
             and not {"fallback_model", "fallback_engine", "route", "noca_upstream_model"} & obj.keys())
 
 
