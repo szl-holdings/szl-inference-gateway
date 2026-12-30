@@ -17,7 +17,13 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from szl_inference_gateway.ollama_catalog import MAX_ACTIVE_CATALOG_OPERATIONS, check_backend_health  # noqa: E402
+from szl_inference_gateway.ollama_catalog import (  # noqa: E402
+    CATALOG_BUDGET_SECONDS,
+    MAX_ACTIVE_CATALOG_OPERATIONS,
+    check_backend_health,
+    check_profile_inventory,
+    require_profile_model,
+)
 from szl_inference_gateway.origin_allowlist import (  # noqa: E402
     FOREVER_HOME,
     FOREVER_HOME_MODEL,
@@ -113,11 +119,7 @@ def _profile_models(raw: bytes) -> bytes:
 
     The llama-server reply also carries file, architecture and runtime details.
     """
-    rows = _profile_json(raw).get("data")
-    if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
-            or rows[0].get("id") != FOREVER_HOME_MODEL
-            or rows[0].get("aliases", []) not in ([], [FOREVER_HOME_MODEL])):
-        raise ValueError("model mismatch")
+    require_profile_model(_profile_json(raw))
     listed = {"object": "list", "data": [{"id": FOREVER_HOME_MODEL, "object": "model"}]}
     return json.dumps(listed, separators=(",", ":")).encode("utf-8")
 
@@ -242,7 +244,7 @@ class OriginHandler(BaseHTTPRequestHandler):
         self._send(response.status, payload, content_type)
 
     def _default_readyz(self) -> None:
-        """Default single-backend readiness: probe only the pinned loopback /health.
+        """Check loopback health and the shared profile's model identity.
 
         Reports backend reachability and never claims execution qualification.
         """
@@ -258,7 +260,7 @@ class OriginHandler(BaseHTTPRequestHandler):
                 check_backend_health(pin)
                 ready = True
             except CatalogError as exc:
-                if exc.reason == "BACKEND_NOT_READY":
+                if exc.reason in ("BACKEND_NOT_READY", "BACKEND_MODEL_MISMATCH"):
                     reason = exc.reason
                 elif exc.reason == "OLLAMA_CATALOG_DEADLINE":
                     reason = "BACKEND_PROBE_DEADLINE"
@@ -266,7 +268,7 @@ class OriginHandler(BaseHTTPRequestHandler):
                 self.server.health_slots.release()
         body = {
             "status": "ok" if ready else "not_ready",
-            "scope": "backend_health_only",
+            "scope": "backend_health_and_model" if pin == FOREVER_HOME else "backend_health_only",
             "backend_ready": ready,
             "execution_qualified": False,
         }
@@ -456,21 +458,11 @@ class OriginHandler(BaseHTTPRequestHandler):
         self._backend("POST", safe_path, body)
 
     def _profile_inventory_matches(self) -> bool:
-        conn = http.client.HTTPConnection("127.0.0.1", FOREVER_HOME.port, timeout=5)
         try:
-            conn.request("GET", "/v1/models", headers={"Connection": "close"})
-            with conn.getresponse() as response:
-                if response.status != 200 or response.headers.get_content_type() != "application/json":
-                    return False
-                payload = response.read(MESSAGE_LIMIT + 1)
-                if len(payload) > MESSAGE_LIMIT:
-                    return False
-                _profile_models(payload)
+            check_profile_inventory(time.monotonic() + CATALOG_BUDGET_SECONDS)
             return True
-        except (OSError, http.client.HTTPException, ValueError):
+        except CatalogError:
             return False
-        finally:
-            conn.close()
 
     def _shadow_observe(self, body: bytes) -> None:
         # Observer-only prefix-locality record. Disabled unless a local

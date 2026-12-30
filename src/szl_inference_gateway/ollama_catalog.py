@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime
 from pathlib import Path
 
-from .origin_allowlist import FOREVER_HOME, OriginConfigError, PinnedOrigin
+from .origin_allowlist import FOREVER_HOME, FOREVER_HOME_MODEL, OriginConfigError, PinnedOrigin
 
 # Only these two loopback sockets are admitted for this profile. Operator
 # configuration records manifest digests, never hosts, ports or replacement IDs.
@@ -107,12 +107,15 @@ class _ResponseSocket:
         return io.BufferedReader(_DeadlineReader(self.sock, self.deadline))
 
 
-def _probe(pin: PinnedOrigin, deadline: float, *, health: bool) -> dict:
-    if pin not in ((LOCAL, FOREVER_HOME) if health else (LOCAL, CLOUD)):
+def _probe(pin: PinnedOrigin, deadline: float, *, route: str) -> dict:
+    if route == "/health" and pin in (LOCAL, FOREVER_HOME):
+        target, limit, invalid = "/health", 64 * 1024, "BACKEND_NOT_READY"
+    elif route == "/v1/models" and pin == FOREVER_HOME:
+        target, limit, invalid = "/v1/models", TAGS_LIMIT, "BACKEND_MODEL_MISMATCH"
+    elif route == "/api/tags" and pin in (LOCAL, CLOUD):
+        target, limit, invalid = "/api/tags", TAGS_LIMIT, "OLLAMA_CATALOG_UNAVAILABLE"
+    else:
         raise CatalogError("OLLAMA_CATALOG_UNAVAILABLE")
-    target = "/health" if health else "/api/tags"
-    limit = 64 * 1024 if health else TAGS_LIMIT
-    invalid = "BACKEND_NOT_READY" if health else "OLLAMA_CATALOG_UNAVAILABLE"
     if type(pin.port) is not int:
         raise CatalogError("OLLAMA_CATALOG_UNAVAILABLE")
     # Literal loopback only: no resolver, redirects, or proxy environment.
@@ -152,19 +155,39 @@ def _probe(pin: PinnedOrigin, deadline: float, *, health: bool) -> dict:
 
 
 def _tags(pin: PinnedOrigin, deadline: float) -> list:
-    rows = _probe(pin, deadline, health=False).get("models")
+    rows = _probe(pin, deadline, route="/api/tags").get("models")
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise CatalogError("OLLAMA_CATALOG_UNAVAILABLE")
     _remaining(deadline)
     return rows
 
 
+def require_profile_model(listing: dict) -> None:
+    """Use the same exact ID and alias rule for readiness, display and dispatch."""
+    rows = listing.get("data")
+    if ("error" in listing or not isinstance(rows, list) or len(rows) != 1
+            or not isinstance(rows[0], dict) or rows[0].get("id") != FOREVER_HOME_MODEL
+            or rows[0].get("aliases", []) not in ([], [FOREVER_HOME_MODEL])):
+        raise ValueError("model mismatch")
+
+
+def check_profile_inventory(deadline: float) -> None:
+    listing = _probe(FOREVER_HOME, deadline, route="/v1/models")
+    try:
+        require_profile_model(listing)
+    except ValueError as exc:
+        raise CatalogError("BACKEND_MODEL_MISMATCH") from exc
+    _remaining(deadline)
+
+
 def check_backend_health(pin: PinnedOrigin) -> None:
-    """Require one complete response from the approved single-backend health route."""
+    """Keep health and any required identity probe within a single budget."""
     deadline = time.monotonic() + CATALOG_BUDGET_SECONDS
-    if _probe(pin, deadline, health=True).get("status") != "ok":
+    if _probe(pin, deadline, route="/health").get("status") != "ok":
         raise CatalogError("BACKEND_NOT_READY")
     _remaining(deadline)
+    if pin == FOREVER_HOME:
+        check_profile_inventory(deadline)
 
 
 class OllamaCatalog:

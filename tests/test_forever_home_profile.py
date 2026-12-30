@@ -133,7 +133,7 @@ def test_ready_and_models_publish_only_the_pinned_name(running) -> None:
     assert _call(port, "GET", "/v1/models") == (
         200, {"object": "list", "data": [{"id": FOREVER_HOME_MODEL, "object": "model"}]},
     )
-    assert backend.seen == [("GET", "/health"), ("GET", "/v1/models")]
+    assert backend.seen == [("GET", "/health"), ("GET", "/v1/models"), ("GET", "/v1/models")]
 
 
 @pytest.mark.parametrize("reply", [
@@ -264,3 +264,55 @@ def test_large_body_refused_before_backend(running):
     port, backend = running
     assert _call(port, "POST", "/v1/chat/completions", b"x" * 16385)[0] == 413
     assert not backend.seen
+
+
+@pytest.mark.parametrize("reply", [
+    (200, _models("changed")),
+    (200, _models(FOREVER_HOME_MODEL, "another")),
+    (200, _models()),
+    (200, b'{"data":null}'),
+    (200, b'{"data":[],"data":[]}'),
+    (200, json.dumps({"data": [{"id": FOREVER_HOME_MODEL, "aliases": ["other"]}]}).encode()),
+    (503, _models(FOREVER_HOME_MODEL)),
+])
+def test_healthy_process_with_unverified_catalog_is_not_ready(running, reply):
+    port, backend = running
+    backend.replies["/v1/models"] = reply
+    status, result = _call(port, "GET", "/readyz")
+    assert status == 503
+    assert result["backend_ready"] is False
+    assert result["execution_qualified"] is False
+    assert result["admission"] == {"state": "HOLD", "reason": "BACKEND_MODEL_MISMATCH"}
+    assert backend.seen == [("GET", "/health"), ("GET", "/v1/models")]
+    # Fresh check, no stale negative or positive state.
+    backend.replies["/v1/models"] = (200, _models(FOREVER_HOME_MODEL))
+    status, result = _call(port, "GET", "/readyz")
+    assert status == 200 and result["execution_qualified"] is False
+
+
+def test_failed_health_short_circuits_inventory(running):
+    port, backend = running
+    backend.replies["/health"] = (503, b'{}')
+    status, result = _call(port, "GET", "/readyz")
+    assert status == 503
+    assert result["admission"]["reason"] == "BACKEND_NOT_READY"
+    assert backend.seen == [("GET", "/health")]
+
+
+def test_health_and_model_probe_use_one_deadline(monkeypatch):
+    from szl_inference_gateway import ollama_catalog as catalog
+
+    calls = []
+
+    def record(pin, deadline, **options):
+        calls.append((pin, deadline))
+        if len(calls) == 1:
+            return {"status": "ok"}
+        return {"data": [{"id": FOREVER_HOME_MODEL}]}
+
+    monkeypatch.setattr(catalog, "_probe", record)
+    catalog.check_backend_health(FOREVER_HOME)
+    assert len(calls) == 2 and calls[0] == calls[1]
+    calls.clear()
+    catalog.check_backend_health(catalog.LOCAL)
+    assert len(calls) == 1 and calls[0][0] == catalog.LOCAL
