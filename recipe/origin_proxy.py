@@ -386,7 +386,7 @@ class OriginHandler(BaseHTTPRequestHandler):
             return
         slot = (getattr(self.server, "profile_slot", None)
                 if safe_path == "/v1/chat/completions" else None)
-        body = self._read_post_body(PROFILE_BODY_LIMIT if slot is not None else MESSAGE_LIMIT)
+        body = self._read_post_body(PROFILE_BODY_LIMIT) if slot is not None else self._read_post_body()
         if body is None:
             return
         if safe_path == "/v1/cosmos/generate":
