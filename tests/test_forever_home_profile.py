@@ -72,6 +72,7 @@ def running():
     backend.seen = []
     backend.replies = {"/health": (200, b'{"status":"ok"}'), "/v1/models": (200, _models(FOREVER_HOME_MODEL))}
     proxy = _server()
+    backend.proxy = proxy
     for server in (backend, proxy):
         threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -166,3 +167,98 @@ def test_chat_without_payment_keys_never_reaches_the_model(running) -> None:
     assert status == 403
     assert body["admission"]["state"] == "HOLD"
     assert backend.seen == []
+
+
+def _chat(**changes):
+    request = {"model": FOREVER_HOME_MODEL, "messages": [{"role": "user", "content": "hi"}],
+               "max_tokens": 1}
+    request.update(changes)
+    return json.dumps(request).encode()
+
+
+@pytest.mark.parametrize("args", [
+    {}, {"max_tokens": 256, "stream": False},
+    {"messages": [{"role": "assistant", "content": "hi"}] * 32},
+])
+def test_chat_accepts_only_bounded_text(args):
+    assert origin_proxy._profile_chat(_chat(**args)) is None
+
+
+@pytest.mark.parametrize("args", [
+    {"model": "other"}, {"model": []}, {"max_tokens": 0}, {"max_tokens": 257},
+    {"max_tokens": -1}, {"max_tokens": True}, {"max_tokens": 1.5}, {"max_tokens": "5"},
+    {"temperature": 0.7}, {"n": 2}, {"stream": True}, {"stream": 0}, {"stream": None},
+    {"messages": []}, {"messages": [{"role": "user", "content": "x"}] * 33},
+    {"messages": [{"role": [], "content": "hi"}]},
+    {"messages": [{"role": "user", "content": " "}]},
+    {"messages": [{"role": "user", "content": "\ud800"}]},
+    {"messages": [{"role": "user", "content": "x" * 16384}]},
+])
+def test_chat_rejects_unsupported_requests(args):
+    with pytest.raises(ValueError):
+        origin_proxy._profile_chat(_chat(**args))
+
+
+@pytest.mark.parametrize("field", ["model", "messages", "max_tokens"])
+def test_chat_requires_every_field(field):
+    body = json.loads(_chat())
+    del body[field]
+    with pytest.raises(ValueError):
+        origin_proxy._profile_chat(json.dumps(body).encode())
+
+
+@pytest.mark.parametrize("payload", [
+    b"[]", b"\xff", b'{"model":"a","model":"b"}', b'{"data":NaN}',
+    b'{"data":1,"data":[]}', b'{"nested":{"id":1,"id":2}}', b"[" * 2000 + b"]" * 2000,
+])
+def test_profile_json_refuses_ambiguous_input(payload):
+    with pytest.raises(ValueError):
+        origin_proxy._profile_json(payload)
+
+
+def test_profile_rejects_alternate_names():
+    listing = {"data": [{"id": FOREVER_HOME_MODEL, "aliases": ["other"]}]}
+    with pytest.raises(ValueError):
+        origin_proxy._profile_models(json.dumps(listing).encode())
+
+
+def _completion(name):
+    return json.dumps({"model": name, "choices": [
+        {"message": {"role": "assistant", "content": "synthetic"}}]}).encode()
+
+
+def test_completion_is_bound_to_one_profile():
+    origin_proxy._profile_completion(_completion(FOREVER_HOME_MODEL))
+    for body in (_completion("other"), b"{}", b'{"error":"upstream"}'):
+        with pytest.raises(ValueError):
+            origin_proxy._profile_completion(body)
+
+
+def test_profile_busy_does_not_consume_or_forward(running):
+    port, backend = running
+    proxy = backend.proxy
+    with proxy.profile_slot:
+        status, body = _call(port, "POST", "/v1/chat/completions", _chat())
+        assert (status, body["admission"]["reason"]) == (503, "PROFILE_ORIGIN_BUSY")
+    # Payment is still required and a refusal must free the slot.
+    assert _call(port, "POST", "/v1/chat/completions", _chat())[0] == 403
+    assert proxy.profile_slot.acquire(blocking=False)
+    proxy.profile_slot.release()
+    assert not backend.seen
+
+
+def test_profile_checks_catalog_on_demand(running):
+    _, backend = running
+    handler = object.__new__(origin_proxy.OriginHandler)
+    assert handler._profile_inventory_matches()
+    backend.replies["/v1/models"] = (200, _models("changed"))
+    assert not handler._profile_inventory_matches()
+    backend.replies["/v1/models"] = (503, _models(FOREVER_HOME_MODEL))
+    assert not handler._profile_inventory_matches()
+    assert backend.seen == [("GET", "/v1/models")] * 3
+
+
+def test_large_body_refused_before_backend(running):
+    port, backend = running
+    assert _call(port, "POST", "/v1/chat/completions", b"x" * 16385)[0] == 413
+    assert not backend.seen

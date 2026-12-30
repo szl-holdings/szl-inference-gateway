@@ -50,13 +50,73 @@ def _json(status: int, body: dict) -> tuple[int, bytes, str]:
     return status, payload, "application/json"
 
 
+PROFILE_BODY_LIMIT = 16_384
+PROFILE_TOKEN_LIMIT = 256
+
+
+def _profile_json(raw: bytes) -> dict:
+    """Decode an unambiguous UTF-8 object without altering the signed bytes."""
+    def pairs(items):
+        obj = dict(items)
+        if len(obj) != len(items):
+            raise ValueError("duplicate field")
+        return obj
+
+    def reject_constant(_):
+        raise ValueError("invalid number")
+
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=reject_constant)
+    except RecursionError as exc:
+        raise ValueError("invalid depth") from exc
+    if not isinstance(data, dict) or "error" in data:
+        raise ValueError("invalid object")
+    return data
+
+
+def _profile_chat(payload: bytes) -> None:
+    """Bound the shared profile to one non-streaming text completion."""
+    if len(payload) > PROFILE_BODY_LIMIT:
+        raise ValueError("request too large")
+    data = _profile_json(payload)
+    if (data.keys() - {"model", "messages", "max_tokens", "stream"}
+            or data.get("model") != FOREVER_HOME_MODEL
+            or data.get("stream", False) is not False):
+        raise ValueError("unsupported request")
+    limit = data.get("max_tokens")
+    if type(limit) is not int or not 1 <= limit <= PROFILE_TOKEN_LIMIT:
+        raise ValueError("invalid output limit")
+    messages = data.get("messages")
+    if not isinstance(messages, list) or not 1 <= len(messages) <= 32:
+        raise ValueError("invalid messages")
+    for message in messages:
+        if (not isinstance(message, dict) or set(message) != {"role", "content"}
+                or message["role"] not in ("system", "user", "assistant")
+                or not isinstance(message["content"], str) or not message["content"].strip()):
+            raise ValueError("invalid message")
+        message["content"].encode("utf-8")
+
+
+def _profile_completion(payload: bytes) -> None:
+    result = _profile_json(payload)
+    choices = result.get("choices")
+    if (result.get("model") != FOREVER_HOME_MODEL or not isinstance(choices, list)
+            or len(choices) != 1 or not isinstance(choices[0], dict)
+            or not isinstance(choices[0].get("message"), dict)
+            or choices[0]["message"].get("role") != "assistant"
+            or not isinstance(choices[0]["message"].get("content"), str)):
+        raise ValueError("invalid completion")
+
+
 def _profile_models(raw: bytes) -> bytes:
     """Publish only the pinned model ID. Refuse any other backend catalog.
 
     The llama-server reply also carries file, architecture and runtime details.
     """
-    rows = json.loads(raw)["data"]
-    if not isinstance(rows, list) or [row["id"] for row in rows] != [FOREVER_HOME_MODEL]:
+    rows = _profile_json(raw).get("data")
+    if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+            or rows[0].get("id") != FOREVER_HOME_MODEL
+            or rows[0].get("aliases", []) not in ([], [FOREVER_HOME_MODEL])):
         raise ValueError("model mismatch")
     listed = {"object": "list", "data": [{"id": FOREVER_HOME_MODEL, "object": "model"}]}
     return json.dumps(listed, separators=(",", ":")).encode("utf-8")
@@ -155,6 +215,16 @@ class OriginHandler(BaseHTTPRequestHandler):
                 payload = checked_response(payload)
             except ValueError:
                 self._deny("COSMOS_RESPONSE_UNVERIFIED", 502)
+                return
+            content_type = "application/json"
+        elif profiled and safe_path == "/v1/chat/completions":
+            if response.status != 200 or response.headers.get_content_type() != "application/json":
+                self._deny("PROFILE_COMPLETION_UNAVAILABLE", 502)
+                return
+            try:
+                _profile_completion(payload)
+            except ValueError:
+                self._deny("PROFILE_COMPLETION_UNVERIFIED", 502)
                 return
             content_type = "application/json"
         elif profiled and safe_path == "/v1/models":
@@ -265,7 +335,9 @@ class OriginHandler(BaseHTTPRequestHandler):
             self._reject_unread_body("REQUEST_LENGTH_INVALID", 400)
             return None
         length = int(literal)
-        if length > MESSAGE_LIMIT:
+        limit = (PROFILE_BODY_LIMIT if self.server.pin == FOREVER_HOME
+                 and self.path == "/v1/chat/completions" else MESSAGE_LIMIT)
+        if length > limit:
             self._reject_unread_body("REQUEST_BODY_TOO_LARGE", 413)
             return None
         if length == 0:
@@ -328,6 +400,16 @@ class OriginHandler(BaseHTTPRequestHandler):
             finally:
                 self.server.cosmos_slot.release()
             return
+        if self.server.pin == FOREVER_HOME:
+            # Reject overload before spending a signed payment context.
+            if not self.server.profile_slot.acquire(blocking=False):
+                self._deny("PROFILE_ORIGIN_BUSY", 503)
+                return
+            try:
+                self._paid_post(safe_path, body)
+            finally:
+                self.server.profile_slot.release()
+            return
         self._paid_post(safe_path, body)
 
     def _paid_post(self, safe_path: str, body: bytes) -> None:
@@ -357,8 +439,38 @@ class OriginHandler(BaseHTTPRequestHandler):
             except ValueError:
                 self._deny("COSMOS_INPUT_INVALID", 400)
                 return
+        if safe_path == "/v1/chat/completions" and self.server.pin == FOREVER_HOME:
+            media = self.headers.get_all("Content-Type", [])
+            if len(media) != 1 or self.headers.get_content_type() != "application/json":
+                self._deny("PROFILE_JSON_REQUIRED", 415)
+                return
+            try:
+                _profile_chat(body)
+            except ValueError:
+                self._deny("PROFILE_CHAT_INVALID", 400)
+                return
+            if not self._profile_inventory_matches():
+                self._deny("BACKEND_MODEL_MISMATCH", 503)
+                return
         self._shadow_observe(body)
         self._backend("POST", safe_path, body)
+
+    def _profile_inventory_matches(self) -> bool:
+        conn = http.client.HTTPConnection("127.0.0.1", FOREVER_HOME.port, timeout=5)
+        try:
+            conn.request("GET", "/v1/models", headers={"Connection": "close"})
+            with conn.getresponse() as response:
+                if response.status != 200 or response.headers.get_content_type() != "application/json":
+                    return False
+                payload = response.read(MESSAGE_LIMIT + 1)
+                if len(payload) > MESSAGE_LIMIT:
+                    return False
+                _profile_models(payload)
+            return True
+        except (OSError, http.client.HTTPException, ValueError):
+            return False
+        finally:
+            conn.close()
 
     def _shadow_observe(self, body: bytes) -> None:
         # Observer-only prefix-locality record. Disabled unless a local
@@ -437,6 +549,7 @@ class OriginServer(ThreadingHTTPServer):
         _validate_ports(pin, address[1], cosmos_backend_port, ollama_catalog)
         self.health_slots = threading.BoundedSemaphore(MAX_ACTIVE_CATALOG_OPERATIONS)
         self.cosmos_slot = threading.BoundedSemaphore(1)
+        self.profile_slot = threading.BoundedSemaphore(1)
         self.ollama_catalog = ollama_catalog
         self.replay_cache = ReplayCache() if replay_db is None else SQLiteReplayCache(replay_db)
         super().__init__(address, handler)
