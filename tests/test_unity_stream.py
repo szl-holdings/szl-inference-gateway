@@ -198,6 +198,16 @@ def test_reject_conflicting_route_metadata(key, stream):
     assert not check_pair(replies, CHALLENGES)
 
 
+@pytest.mark.parametrize("flag, valid", [(False, True), (True, False), (0, False), ("false", False), (None, False)])
+def test_serve_fallback_used_must_be_boolean_false(flag, valid):
+    replies = pair()
+    replies[KIMI]["body"]["szl"]["fallback_used"] = flag
+    assert check_pair(replies, CHALLENGES) is valid
+    rows = frames()
+    rows[-1]["szl"]["fallback_used"] = flag
+    assert check_pair({**pair(), SUPER: capture(rows)}, CHALLENGES) is valid
+
+
 def test_cli_pair(tmp_path, capsys):
     def put(name, doc):
         path = tmp_path / name
