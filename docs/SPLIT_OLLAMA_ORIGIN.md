@@ -141,6 +141,26 @@ It cannot authenticate the origin, verify the weights, establish payment,
 prove GPU placement or authorize publication. Keep the signed origin checks
 and release gates in place.
 
+### Validate a Unity streaming capture
+
+For an independently authorized streaming test, use a fresh challenge. Store
+the HTTP status as `status`, the Content-Type value as `content_type`, and
+the unmodified SSE text as `body` in a JSON object. Omit all other headers.
+The complete file is limited to 256 KiB. Run the following offline check.
+
+```sh
+python -m szl_inference_gateway.unity_compat --before original.json --candidate proposed.json \
+  --stream stream.json --challenge challenge.json
+```
+
+This strict check expects Unity's single-line data events in order. It
+requires an assistant role, exact challenge text, one stop, consistent usage
+counts and the terminal `[DONE]` record. Each event must identify the same
+request and Super engine, including the usage event. An engine missing from
+the deployed stream yields a mismatch even if the text is correct. A
+successful result covers only this captured mode. Check the regular reply
+separately. Never retry a billed request to obtain missing evidence.
+
 ### Check responses from an approved independent client
 
 1. Capture a fresh successful `GET /v1/models` body from the private mixed
