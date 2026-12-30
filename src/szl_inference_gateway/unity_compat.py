@@ -99,15 +99,32 @@ def _clean(obj):
     )
 
 
+def _route(row, model):
+    """Cross-check the reported engine and reject conflicting route metadata."""
+    meta = row.get("szl")
+    if not _clean(meta) or meta.get("engine") not in (model, model.removesuffix(":cloud")):
+        return False
+    return all(_route_fields(obj, model, meta["engine"]) for obj in (row, meta))
+
+
+def _route_fields(obj, model, engine):
+    return (obj.get("engine", engine) == engine and obj.get("model", model) == model
+            and obj.get("owned_by", CLOUD) == CLOUD and obj.get("fallback", False) is False
+            and not {"fallback_model", "fallback_engine", "route", "noca_upstream_model"} & obj.keys())
+
+
 def check_reply(body, expected):
-    """Check the reported engine as well as the echoed request ID."""
+    """Validate a regular Super reply, retaining the legacy ID-optional format."""
+    return _reply(body, expected, SUPER)
+
+
+def _reply(body, expected, model):
     if (not _name(expected) or len(expected) < 16 or not _clean(body)
-            or body.get("model") != SUPER or body.get("object") != "chat.completion"
+            or body.get("model") != model or body.get("object") != "chat.completion"
             or {"message", "response", "content", "text", "output"} & body.keys()):
         return False
-    meta, choices = body.get("szl"), body.get("choices")
-    if (not _clean(meta) or meta.get("engine") not in (SUPER, SUPER.removesuffix(":cloud"))
-            or not isinstance(choices, list) or len(choices) != 1):
+    choices = body.get("choices")
+    if not _route(body, model) or not isinstance(choices, list) or len(choices) != 1:
         return False
     item = choices[0]
     if (not _clean(item) or type(item.get("index")) is not int or item["index"] != 0
@@ -115,16 +132,18 @@ def check_reply(body, expected):
         return False
     message = item.get("message")
     return (_clean(message) and not {"text", "response"} & message.keys()
+            and all("szl" not in obj and _route_fields(obj, model, body["szl"]["engine"])
+                    for obj in (item, message))
             and message.get("role") == "assistant"
             and message.get("content") == expected)
 
 
-def _same_super_engine(labels):
+def _same_engine(labels, model):
     """Use one provider spelling for the entire response, including the usage event."""
     if not isinstance(labels, list) or not labels:
         return False
     first = labels[0]
-    if not isinstance(first, str) or first not in (SUPER, SUPER.removesuffix(":cloud")):
+    if not isinstance(first, str) or first not in (model, model.removesuffix(":cloud")):
         return False
     return all(isinstance(label, str) and label == first for label in labels)
 
@@ -138,63 +157,93 @@ def _usage_ok(usage):
 
 def check_stream(capture, expected):
     """Check Unity's single-line SSE format. A partial stream is never a completion."""
+    return _stream_id(capture, expected, SUPER) is not None
+
+
+def _stream_id(capture, expected, model):
     if (not isinstance(capture, dict) or set(capture) != {"status", "content_type", "body"}
             or type(capture["status"]) is not int or capture["status"] != 200
             or capture["content_type"] not in ("text/event-stream", "text/event-stream; charset=utf-8")
             or not _name(expected) or len(expected) < 16 or not isinstance(capture["body"], str)):
-        return False
+        return None
     raw = capture["body"].replace("\r\n", "\n")
     if len(raw) > LIMIT or "\r" in raw or not raw.endswith("data: [DONE]\n\n"):
-        return False
+        return None
     frames = raw.removesuffix("data: [DONE]\n\n").split("\n\n")
     if frames[-1] or not 5 <= len(frames) <= 260:
-        return False
+        return None
     labels, pieces = [], []
     request_id = None
     for index, frame in enumerate(frames[:-1]):
         if not frame.startswith("data: ") or "\n" in frame:
-            return False
+            return None
         try:
             row = json.loads(frame[6:], object_pairs_hook=_unique, parse_constant=_invalid)
         except (ValueError, RecursionError):
-            return False
-        if (not isinstance(row, dict) or row.get("model") != SUPER
+            return None
+        if (not isinstance(row, dict) or row.get("model") != model
                 or row.get("object") != "chat.completion.chunk"
                 or type(row.get("created")) is not int or row["created"] < 0
-                or not _name(row.get("id")) or not _clean(row.get("szl"))
+                or not _name(row.get("id")) or not _route(row, model)
                 or not isinstance(row.get("choices"), list)):
-            return False
+            return None
         if request_id is None:
             request_id = row["id"]
         if row["id"] != request_id:
-            return False
+            return None
         labels.append(row["szl"].get("engine"))
         keys = {"id", "object", "created", "model", "choices", "szl"}
         if index == len(frames) - 2:
             if set(row) != keys | {"usage"} or row["choices"] or not _usage_ok(row["usage"]):
-                return False
+                return None
             continue
         if set(row) != keys or len(row["choices"]) != 1:
-            return False
+            return None
         choice = row["choices"][0]
         if (not isinstance(choice, dict) or set(choice) != {"index", "delta", "finish_reason"}
                 or type(choice["index"]) is not int or choice["index"] != 0):
-            return False
+            return None
         delta, finish = choice["delta"], choice["finish_reason"]
         if index == len(frames) - 3:
             if finish != "stop" or delta != {}:
-                return False
+                return None
         elif finish is not None:
-            return False
+            return None
         elif index == 0:
             if delta != {"role": "assistant"}:
-                return False
+                return None
         elif (isinstance(delta, dict) and set(delta) == {"content"}
               and isinstance(delta["content"], str) and delta["content"]):
             pieces.append(delta["content"])
         else:
-            return False
-    return _same_super_engine(labels) and "".join(pieces) == expected
+            return None
+    if _same_engine(labels, model) and "".join(pieces) == expected:
+        return request_id
+    return None
+
+
+def _capture_id(capture, expected, model):
+    if not isinstance(capture, dict):
+        return None
+    if "content_type" in capture:
+        return _stream_id(capture, expected, model)
+    if (set(capture) != {"status", "body"} or type(capture["status"]) is not int
+            or capture["status"] != 200 or not _reply(capture["body"], expected, model)):
+        return None
+    request_id = capture["body"].get("id")
+    return request_id if _name(request_id) else None
+
+
+def check_pair(captures, challenges):
+    """Check both routes within one batch. Cross-batch freshness is external."""
+    if any(not isinstance(doc, dict) or set(doc) != {KIMI, SUPER}
+           for doc in (captures, challenges)):
+        return False
+    if challenges[KIMI] == challenges[SUPER]:
+        return False
+    kimi = _capture_id(captures[KIMI], challenges[KIMI], KIMI)
+    super_id = _capture_id(captures[SUPER], challenges[SUPER], SUPER)
+    return kimi is not None and super_id is not None and kimi != super_id
 
 
 def main(argv=None):
@@ -204,12 +253,13 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--reply", help="Independent status and Unity response body")
     mode.add_argument("--stream", help="Unity SSE capture with status, content_type and raw body")
-    parser.add_argument("--challenge", help="File containing the expected single-use JSON string")
+    mode.add_argument("--pair", help="Independent Kimi and Super captures keyed by exact cloud ID")
+    parser.add_argument("--challenge", help="Expected JSON string or, for --pair, map by cloud ID")
     args = parser.parse_args(argv)
     result = {"scope": "unity_catalog", "production_authorized": False,
               "payment_verified": False, "placement_verified": False}
     try:
-        if (args.reply is None and args.stream is None) != (args.challenge is None):
+        if (args.reply is None and args.stream is None and args.pair is None) != (args.challenge is None):
             raise ValueError("incomplete reply check")
         counts = compare(_load(args.before), _load(args.candidate))
         reply = None
@@ -222,6 +272,9 @@ def main(argv=None):
         if args.stream is not None:
             result["scope"] = "unity_stream"
             reply = check_stream(_load(args.stream), _load(args.challenge))
+        if args.pair is not None:
+            result["scope"] = "unity_pair"
+            reply = check_pair(_load(args.pair), _load(args.challenge))
         result.update(counts, reply_matches=reply)
         if not counts["compatible"]:
             result["result"] = "CATALOG_MISMATCH"

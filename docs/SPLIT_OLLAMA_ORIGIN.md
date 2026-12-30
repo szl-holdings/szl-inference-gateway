@@ -161,6 +161,29 @@ the deployed stream yields a mismatch even if the text is correct. A
 successful result covers only this captured mode. Check the regular reply
 separately. Never retry a billed request to obtain missing evidence.
 
+### Verify Kimi and Super together
+
+Use two independently authorized Unity chat captures from the same candidate.
+Each may be a regular reply or an SSE stream in the formats above. Save the
+two envelopes in one object keyed by `kimi-k3.1-pro:cloud` and
+`nemotron-3.5-super:cloud`. In a separate file, map exactly those keys to
+different fresh challenge strings generated before the requests. Do not
+derive the challenges from the responses. Each file is limited to 256 KiB.
+
+```sh
+python -m szl_inference_gateway.unity_compat --before original.json --candidate proposed.json \
+  --pair captures.json --challenge challenges.json
+```
+
+The pair requires two distinct completion IDs, exact model and engine
+identity, and completed replies to the corresponding challenges. A fallback,
+a partial stream or one successful route alone fails. The single-route modes
+still check Super only. The CLI reports aggregate consistency without printing
+IDs or challenges. It keeps no replay ledger. Enforce challenge freshness
+across batches at capture time. Raw Ollama replies lack Unity metadata and
+cannot substitute for these captures. This check grants no execution,
+payment, placement or release authority.
+
 ### Check responses from an approved independent client
 
 1. Capture a fresh successful `GET /v1/models` body from the private mixed
