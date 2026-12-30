@@ -242,7 +242,9 @@ def test_profile_busy_does_not_consume_or_forward(running):
         assert (status, body["admission"]["reason"]) == (503, "PROFILE_ORIGIN_BUSY")
     # Payment is still required and a refusal must free the slot.
     assert _call(port, "POST", "/v1/chat/completions", _chat())[0] == 403
-    assert proxy.profile_slot.acquire(blocking=False)
+    # A complete HTTP reply can arrive before do_POST releases the slot in
+    # its finally block. Wait for the release, but still fail on a leak.
+    assert proxy.profile_slot.acquire(timeout=2)
     proxy.profile_slot.release()
     assert not backend.seen
 
