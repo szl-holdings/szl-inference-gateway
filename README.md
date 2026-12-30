@@ -67,7 +67,18 @@ profile cannot be combined with the Cosmos or Ollama catalog options.
 serves anything else, it returns 503 `BACKEND_MODEL_MISMATCH`.
 
 Without valid payment keys the proxy starts as `metadata_only` and refuses
-chat. This profile does not establish payment, capacity or model quality.
+chat. The shared profile accepts one chat request at a time per proxy process.
+An overlapping request returns 503 before authorization. Each request may carry
+up to 16 KiB of UTF-8 JSON and 1–32 text messages. Supply the exact model ID
+and an integer `max_tokens` from 1 through 256. The only optional field is
+`stream`, which must be false. Each message contains only `role` and `content`.
+
+After payment authorization the proxy checks the body and backend catalog
+before forwarding the original request bytes. A rejected request at that
+stage may already have consumed its payment context. A successful response
+must name the same model and contain one assistant message. These controls
+limit concurrent work and output per call. They provide no daily quota,
+fair scheduling across replicas, model weight attestation or production approval.
 
 ## Cloudflare + x402 monetization
 
