@@ -223,9 +223,9 @@ def test_profile_rejects_alternate_names():
         origin_proxy._profile_models(json.dumps(listing).encode())
 
 
-def _completion(name):
+def _completion(name, content="synthetic"):
     return json.dumps({"model": name, "choices": [
-        {"message": {"role": "assistant", "content": "synthetic"}}]}).encode()
+        {"message": {"role": "assistant", "content": content}}]}).encode()
 
 
 def test_completion_is_bound_to_one_profile():
@@ -233,6 +233,42 @@ def test_completion_is_bound_to_one_profile():
     for body in (_completion("other"), b"{}", b'{"error":"upstream"}'):
         with pytest.raises(ValueError):
             origin_proxy._profile_completion(body)
+
+
+@pytest.mark.parametrize("text", ["  hello\n", "你好，世界", "مرحبا", "🙂 café"])
+def test_profile_completion_preserves_valid_text(text):
+    raw = _completion(FOREVER_HOME_MODEL, content=text)
+    origin_proxy._profile_completion(raw)
+
+
+@pytest.mark.parametrize("text", ["", "   ", "\n\t", "\u2003\u00a0", "\ud800", "\udfff"])
+def test_profile_completion_rejects_invalid_text(text):
+    raw = _completion(FOREVER_HOME_MODEL, content=text)
+    with pytest.raises(ValueError):
+        origin_proxy._profile_completion(raw)
+
+
+@pytest.mark.parametrize("text, expected", [("   ", 502), ("\ud800", 502), ("  café 世界\n", 200)])
+def test_shared_backend_reply_is_checked_once(running, text, expected):
+    _, backend = running
+    path = "/v1/chat/completions"
+    raw = _completion(FOREVER_HOME_MODEL, content=text)
+    backend.replies[path] = (200, raw)
+    handler = object.__new__(origin_proxy.OriginHandler)
+    handler.server = backend.proxy
+    handler.headers = {}
+    captured = []
+    handler._send = lambda status, payload, ct: captured.append((status, payload, ct))
+    handler._backend("POST", path, _chat())
+    assert backend.seen == [("POST", path)]
+    (status, payload, media), = captured
+    assert (status, media) == (expected, "application/json")
+    if expected == 200:
+        assert payload == raw
+    else:
+        assert json.loads(payload) == {
+            "admission": {"state": "HOLD", "reason": "PROFILE_COMPLETION_UNVERIFIED"}
+        }
 
 
 def test_profile_busy_does_not_consume_or_forward(running):
