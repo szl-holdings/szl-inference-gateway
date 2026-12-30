@@ -322,7 +322,7 @@ class OriginHandler(BaseHTTPRequestHandler):
         self.close_connection = True
         self._deny(reason, status)
 
-    def _read_post_body(self) -> bytes | None:
+    def _read_post_body(self, limit: int = MESSAGE_LIMIT) -> bytes | None:
         if self.headers.get_all("Transfer-Encoding"):
             self._reject_unread_body("REQUEST_BODY_AMBIGUOUS", 400)
             return None
@@ -335,8 +335,6 @@ class OriginHandler(BaseHTTPRequestHandler):
             self._reject_unread_body("REQUEST_LENGTH_INVALID", 400)
             return None
         length = int(literal)
-        limit = (PROFILE_BODY_LIMIT if self.server.pin == FOREVER_HOME
-                 and self.path == "/v1/chat/completions" else MESSAGE_LIMIT)
         if length > limit:
             self._reject_unread_body("REQUEST_BODY_TOO_LARGE", 413)
             return None
@@ -386,7 +384,9 @@ class OriginHandler(BaseHTTPRequestHandler):
         else:
             self._reject_unread_body("ROUTE_NOT_EXPOSED", 404)
             return
-        body = self._read_post_body()
+        slot = (getattr(self.server, "profile_slot", None)
+                if safe_path == "/v1/chat/completions" else None)
+        body = self._read_post_body(PROFILE_BODY_LIMIT if slot is not None else MESSAGE_LIMIT)
         if body is None:
             return
         if safe_path == "/v1/cosmos/generate":
@@ -400,15 +400,15 @@ class OriginHandler(BaseHTTPRequestHandler):
             finally:
                 self.server.cosmos_slot.release()
             return
-        if self.server.pin == FOREVER_HOME:
+        if slot is not None:
             # Reject overload before spending a signed payment context.
-            if not self.server.profile_slot.acquire(blocking=False):
+            if not slot.acquire(blocking=False):
                 self._deny("PROFILE_ORIGIN_BUSY", 503)
                 return
             try:
                 self._paid_post(safe_path, body)
             finally:
-                self.server.profile_slot.release()
+                slot.release()
             return
         self._paid_post(safe_path, body)
 
@@ -549,7 +549,7 @@ class OriginServer(ThreadingHTTPServer):
         _validate_ports(pin, address[1], cosmos_backend_port, ollama_catalog)
         self.health_slots = threading.BoundedSemaphore(MAX_ACTIVE_CATALOG_OPERATIONS)
         self.cosmos_slot = threading.BoundedSemaphore(1)
-        self.profile_slot = threading.BoundedSemaphore(1)
+        self.profile_slot = threading.BoundedSemaphore(1) if pin == FOREVER_HOME else None
         self.ollama_catalog = ollama_catalog
         self.replay_cache = ReplayCache() if replay_db is None else SQLiteReplayCache(replay_db)
         super().__init__(address, handler)
