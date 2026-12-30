@@ -25,6 +25,13 @@ def read_lease() -> dict:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
             raise PermissionError("untrusted lease")
+        # Check this open file, even when the scheduler renews by replacement.
+        try:
+            readonly = os.fstatvfs(stream.fileno()).f_flag & os.ST_RDONLY
+        except (AttributeError, NotImplementedError, OSError) as exc:
+            raise PermissionError("lease mount unverified") from exc
+        if not readonly:
+            raise PermissionError("writable lease mount")
         data = stream.read(8193)
         if len(data) > 8192:
             raise ValueError("oversize lease")

@@ -42,6 +42,44 @@ def test_private_mount_unavailable(tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def scheduler_file(tmp_path, monkeypatch):
+    path = tmp_path / "lease.json"
+    path.write_text(json.dumps(LEASE))
+    path.chmod(0o444)
+    monkeypatch.setattr(receiver, "LEASE", path)
+    # CI is unprivileged. Preserve real descriptor, file type and permission bits.
+    real_fstat = os.fstat
+    with patch.object(receiver.os, "fstat", side_effect=lambda fd: SimpleNamespace(
+            st_mode=real_fstat(fd).st_mode, st_uid=0)):
+        yield path
+
+
+def test_lease_mount_rechecked_on_every_open(scheduler_file):
+    expected = scheduler_file.stat()
+
+    def mount(fd):
+        info = os.stat(fd)
+        assert (info.st_dev, info.st_ino) == (expected.st_dev, expected.st_ino)
+        return SimpleNamespace(f_flag=os.ST_RDONLY | os.ST_NOSUID)
+
+    with patch.object(receiver.os, "fstatvfs", side_effect=mount) as check:
+        assert receiver.read_lease() == LEASE
+        check.assert_called_once()
+    with patch.object(receiver.os, "fstatvfs", return_value=SimpleNamespace(f_flag=os.ST_NOSUID)):
+        with pytest.raises(PermissionError, match="writable lease mount"):
+            receiver.read_lease()
+
+
+@pytest.mark.parametrize("error", [OSError(), NotImplementedError(), AttributeError()])
+def test_lease_mount_unreadable_refused_before_parse(scheduler_file, error):
+    with patch.object(receiver.os, "fstatvfs", side_effect=error), \
+            patch.object(receiver, "_object") as parse:
+        with pytest.raises(PermissionError, match="lease mount unverified"):
+            receiver.read_lease()
+        parse.assert_not_called()
+
+
+@pytest.fixture
 def readonly_mount(monkeypatch):
     # Only mock the platform syscall. Exercise real inventory and manifest checks.
     flags = SimpleNamespace(f_flag=os.ST_RDONLY)
