@@ -112,6 +112,10 @@ def _profile_completion(payload: bytes) -> None:
             or choices[0]["message"].get("role") != "assistant"
             or not isinstance(choices[0]["message"].get("content"), str)):
         raise ValueError("invalid completion")
+    content = choices[0]["message"]["content"]
+    if not content.strip():
+        raise ValueError("empty assistant text")
+    content.encode("utf-8")
 
 
 def _profile_models(raw: bytes) -> bytes:

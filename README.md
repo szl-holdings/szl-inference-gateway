@@ -76,7 +76,10 @@ and an integer `max_tokens` from 1 through 256. The only optional field is
 After payment authorization the proxy checks the body and backend catalog
 before forwarding the original request bytes. A rejected request at that
 stage may already have consumed its payment context. A successful response
-must name the same model and contain one assistant message. These controls
+must name the same model and contain one assistant message with nonblank
+text encodable as UTF-8. Blank text and unpaired surrogates return HTTP 502
+with `PROFILE_COMPLETION_UNVERIFIED`. Do not automatically retry a paid request
+after that response. Valid text retains its original bytes. These controls
 limit concurrent work and output per call. They provide no daily quota,
 fair scheduling across replicas, model weight attestation or production approval.
 
