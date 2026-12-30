@@ -166,9 +166,27 @@ def require_profile_model(listing: dict) -> None:
     """Use the same exact ID and alias rule for readiness, display and dispatch."""
     rows = listing.get("data")
     if ("error" in listing or not isinstance(rows, list) or len(rows) != 1
-            or not isinstance(rows[0], dict) or rows[0].get("id") != FOREVER_HOME_MODEL
-            or rows[0].get("aliases", []) not in ([], [FOREVER_HOME_MODEL])):
+            or not isinstance(rows[0], dict) or rows[0].get("id") != FOREVER_HOME_MODEL):
         raise ValueError("model mismatch")
+    # llama.cpp can supply both OpenAI and Ollama inventories in one reply.
+    if "models" in listing:
+        companion = listing["models"]
+        if (not isinstance(companion, list) or len(companion) != 1
+                or not isinstance(companion[0], dict)
+                or companion[0].get("name") != FOREVER_HOME_MODEL
+                or companion[0].get("model") != FOREVER_HOME_MODEL):
+            raise ValueError("companion model mismatch")
+        rows = [rows[0], companion[0]]
+    for row in rows:
+        if ("error" in row or row.get("aliases", []) not in ([], [FOREVER_HOME_MODEL])
+                or any(row.get(k, FOREVER_HOME_MODEL) != FOREVER_HOME_MODEL for k in ("id", "name", "model"))
+                or ("meta" in row and not isinstance(row["meta"], dict))):
+            raise ValueError("model mismatch")
+        if "status" in row:
+            state = row["status"]
+            if (not isinstance(state, dict) or state.get("value") != "loaded" or "error" in state
+                    or state.get("failed", False) is not False or state.get("evicted", False) is not False):
+                raise ValueError("model unavailable")
 
 
 def check_profile_inventory(deadline: float) -> None:

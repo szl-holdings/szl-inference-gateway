@@ -58,7 +58,8 @@ class _ReuseServer(ThreadingHTTPServer):
 
 def _models(*names: str) -> bytes:
     rows = [{"id": name, "object": "model", "meta": {"n_params": 1}, "path": "/private/file.gguf"} for name in names]
-    return json.dumps({"object": "list", "models": [{"name": "extra"}], "data": rows}).encode()
+    companion = [{"name": name, "model": name} for name in names]
+    return json.dumps({"object": "list", "models": companion, "data": rows}).encode()
 
 
 def _server(**overrides) -> origin_proxy.OriginServer:
@@ -316,3 +317,54 @@ def test_health_and_model_probe_use_one_deadline(monkeypatch):
     calls.clear()
     catalog.check_backend_health(catalog.LOCAL)
     assert len(calls) == 1 and calls[0][0] == catalog.LOCAL
+
+
+def test_dual_catalog_checks_apply_to_all_three_paths(running):
+    port, backend = running
+    catalog = json.loads(_models(FOREVER_HOME_MODEL))
+    catalog["models"][0]["name"] = "extra"
+    backend.replies["/v1/models"] = (200, json.dumps(catalog).encode())
+    for path in ("/readyz", "/v1/models"):
+        status, result = _call(port, "GET", path)
+        assert status == 503
+        assert result["admission"]["reason"] == "BACKEND_MODEL_MISMATCH"
+    handler = object.__new__(origin_proxy.OriginHandler)
+    assert not handler._profile_inventory_matches()
+    assert all(method == "GET" for method, _ in backend.seen)
+
+
+@pytest.mark.parametrize("key", ["data", "models"])
+@pytest.mark.parametrize("change", [
+    {"status": {"value": "loading"}}, {"status": None},
+    {"status": {"value": "loaded", "failed": True}},
+    {"status": {"value": "loaded", "evicted": True}},
+    {"status": {"value": "loaded", "error": "failure"}},
+    {"id": "other"}, {"name": "other"}, {"model": "other"},
+    {"aliases": ["other"]}, {"meta": None}, {"error": "unavailable"},
+])
+def test_each_catalog_must_agree_and_report_no_failure(key, change):
+    catalog = json.loads(_models(FOREVER_HOME_MODEL))
+    catalog[key][0].update(change)
+    with pytest.raises(ValueError):
+        origin_proxy._profile_models(json.dumps(catalog).encode())
+
+
+@pytest.mark.parametrize("companion", [
+    None, {}, [], [None], [{"name": FOREVER_HOME_MODEL}],
+    [{"name": FOREVER_HOME_MODEL, "model": FOREVER_HOME_MODEL}] * 2,
+])
+def test_optional_companion_cannot_be_partial(companion):
+    catalog = json.loads(_models(FOREVER_HOME_MODEL))
+    catalog["models"] = companion
+    with pytest.raises(ValueError):
+        origin_proxy._profile_models(json.dumps(catalog).encode())
+
+
+def test_minimal_and_loaded_inventory_publish_the_same_public_fields():
+    minimal = {"data": [{"id": FOREVER_HOME_MODEL}]}
+    full = json.loads(_models(FOREVER_HOME_MODEL))
+    for key in ("data", "models"):
+        full[key][0]["status"] = {"value": "loaded", "failed": False, "evicted": False}
+    assert origin_proxy._profile_models(json.dumps(minimal).encode()) == origin_proxy._profile_models(
+        json.dumps(full).encode()
+    )
