@@ -92,7 +92,9 @@ mapping as UTF-8 JSON using sorted keys, ASCII escaping and no whitespace
 or trailing newline. SHA-256 of those bytes must equal `SNAPSHOT_DIGEST`.
 Never refresh this value from an unverified serving cache.
 The scheduler supplies a root-owned read-only /run/szl/cosmos/lease.json in a
-trusted directory. The five profile fields are supplemented with a lease_id
+trusted directory. On every open the receiver checks the read-only mount flag
+through the file descriptor before parsing. A 0444 file on a writable mount
+or an unavailable mount check yields LEASE_UNTRUSTED. The five profile fields are supplemented with a lease_id
 and integer issued_at and expires_at UTC seconds. Renew within 300 seconds
 using the same lease ID. Changing the reservation requires a new replica.
 The scheduler must isolate and reclaim the GPU on lease loss. The receiver
