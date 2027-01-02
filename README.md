@@ -120,4 +120,4 @@ Apache-2.0 (see [LICENSE](LICENSE)). Third-party components used by deployments 
 - `szl-inference-gateway` **0.1.0** on PyPI: <https://pypi.org/project/szl-inference-gateway/>
   - `szl_inference_gateway-0.1.0-py3-none-any.whl` sha256 `4d26f772067f66bf8e273025b65ddeac05ece11fbe7a53a40faebae48e6ea81c`
   - `szl_inference_gateway-0.1.0.tar.gz` sha256 `23ded6fb282326682f2b7edb522aa32887732402f7372c4c07ff60ea15746689`
-- The SZL evidence-core schemas (receipt/verdict/lineage formats) are published for consumers and auditors at <https://huggingface.co/datasets/SZLHOLDINGS/szl-evidence-schemas>.
+- The receipt, verdict and lineage schema dataset is identified as `SZLHOLDINGS/szl-evidence-schemas`. Anonymous access was unavailable. See the [evidence-core repository](https://github.com/szl-holdings/szl-evidence-core) for the public implementation.
